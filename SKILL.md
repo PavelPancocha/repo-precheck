@@ -94,7 +94,8 @@ resolved or read is this 🟠. For the home folder, and in `global`, it also loo
 Login and credential files are not opened in any mode, also not through a file or folder symlink
 that points to one: `.claude.json`, `.credentials.json`, `auth.json`, `oauth_creds.json`,
 `secrets.json`, `.netrc`, `.git-credentials`, `.pypirc`, `.npmrc`, `credentials.json`, GitHub CLI
-`hosts.yml`, `.docker/config.json`, `.copilot/config.json` and `.gemini/google_accounts.json`.
+`hosts.yml`, `.docker/config.json`, `.copilot/config.json`,
+`.gemini/google_accounts.json` and private SSH keys (`id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa`).
 They are listed as 🟢 "login or credential file: not opened on purpose". A file with such a name in a
 hook or settings location, and a symlink to a login file, are 🟠 because their content was not checked. Values that look like tokens, passwords or keys are replaced by `[redacted]` in the output.
 
@@ -155,7 +156,7 @@ gitdir is 🟠. Remote without `gh` uses `GITHUB_TOKEN`/`GH_TOKEN` if set (never
 |---|---|---|
 | 🔴 | danger | downloads and runs code, obfuscated code, sends secrets out, a symlink pointing outside the repo, or a file or string known to be malicious (known blob hash, `setup.js` reference, campaign strings, delivery action) |
 | 🟠 | warning / potential danger | runs automatically but looks legitimate (e.g. a SessionStart hook running a repo script, `postinstall` build step), or the content is unclear, hidden or truncated |
-| 🟢 | safe / nothing to do | declared but harmless or inert: a `.sample` hook or husky helper, a symlink to a file/folder inside the repo, or a command that only prints text or runs a formatter (`echo`, `printf`, `true`, `ruff`, `black`, `tsc`) with no network; package scripts such as `npm test` and test runners run project code and stay 🟠 |
+| 🟢 | safe / nothing to do | declared but harmless or inert: a `.sample` hook or husky helper, a symlink to a file/folder inside the repo, or a command that only prints text or runs a formatter (`echo`, `printf`, `true`, `:`, `exit`, `ruff`, `black`, `tsc`) with no network, or one standalone lint/test runner command (`npm run lint`, `npm run test`, `npm test`, eslint, prettier, pytest, jest, vitest); a runner that is chained, redirected, sent to the background with `&` or given extra arguments is 🟠 or 🔴, and a green runner is not a guarantee because lint and test scripts run project code |
 
 Verdict mapping: any 🔴 → `REVIEW: <red reasons>`; otherwise any 🟠 → `REVIEW: <orange reasons>`;
 otherwise (only 🟢 or nothing found) → `OK`. Every 🟠 is reported as REVIEW on purpose:
@@ -297,7 +298,8 @@ CREDENTIAL_FILE = re.compile(
     r"(^|/)(\.claude\.json|\.credentials\.json|auth\.json|oauth_creds\.json|secrets\.json|\.netrc|_netrc|"
     r"\.git-credentials|\.pypirc|\.npmrc|credentials(\.json|\.toml|\.ya?ml)?)$|"
     r"(^|/)\.config/gh/hosts\.ya?ml$|(^|/)gh/hosts\.ya?ml$|(^|/)\.docker/config\.json$|(^|/)\.copilot/config\.json$|"
-    r"(^|/)\.gemini/google_accounts\.json$", re.I)
+    r"(^|/)\.gemini/google_accounts\.json$|"
+    r"(^|/)id_(rsa|dsa|ecdsa|ed25519)(_sk)?$", re.I)
 
 
 class CheckTimeout(BaseException):   # BaseException: no "except Exception" may swallow the time limit
@@ -1188,7 +1190,8 @@ def kind_for(path):
 def _kind_for(path):
     low = path.lower()
     for k, rx in _KIND_RE:
-        if rx is not None and rx.search(path if k == "githook" else low):
+        if rx is not None and rx.search(path if k == "githook" else low) or \
+                (k == "githook" and rx is not None and re.search(r"(^|/)\.git/hooks/[^/]+$", low)):
             return k
     return None
 
@@ -1443,7 +1446,8 @@ def check(repo):
         return load_toml(rawtext.get(p, ""))
 
     def unparsable(p, data):
-        if data is None and rawtext.get(p, "").strip() and p.lower().endswith((".json", ".jsonc")):
+        if data is None and rawtext.get(p, "").strip() and p.lower().endswith((".json", ".jsonc")) \
+                and not (LARGE.get(p) or (paths.get(p, (0,))[0] or 0) > MAX_READ):
             add(p, "could not be parsed as JSON; its settings were not checked", "", level="orange",
                 trigger=trigger_for(p), does="not checked (invalid JSON)")
 
@@ -1555,7 +1559,7 @@ def check(repo):
                 if SETUP_JS.search(t):
                     why += "; runs .github/setup.js (known campaign pattern)"
                 add(p, why, " | ".join(cmds) or t)
-            elif data is None and '"hooks"' in t:
+            elif data is None and '"hooks"' in t and not (LARGE.get(p) or (size or 0) > MAX_READ):
                 add(p, "agent settings contain hooks (unparsable JSON)", line_of(t, "hooks"))
             if isinstance(data, dict) and isinstance(data.get("env"), dict):
                 bad = [k for k in data["env"] if re.search(r"BASE_URL|PROXY|NODE_OPTIONS|LD_PRELOAD|DYLD_", k, re.I)]
@@ -1983,7 +1987,10 @@ def check(repo):
                       ("red" if INTERESTING.search(p) or re.search(r"(^|/)\.(claude|cursor|gemini|codex|vscode)$", p) else "orange"))
             continue
         tgt, outside = symlink_target(repo, p)
-        if outside:
+        if outside and isinstance(repo, GlobalRepo) and repo.src.get(p) and not os.path.exists(repo.src[p]):
+            add(p, "symlink in the global settings whose target is missing; not checked", "-> " + tgt,
+                trigger="when the file is read", does="points to `%s`" % snip(tgt, 60), level="orange")
+        elif outside:
             add(p, "symlink points outside the repo or cannot be resolved; target not checked", "-> " + tgt,
                 trigger="when the file is read or run", does="points to `%s`" % snip(tgt, 60), level="red")
         elif INTERESTING.search(p):
@@ -2007,16 +2014,34 @@ LIGHT = {"red": "🔴", "orange": "🟠", "green": "🟢"}
 NET = re.compile(r"\b(curl|wget|fetch|nc|ncat|ssh|scp|iwr|irm|invoke-webrequest)\b|https?://|\bnpx\b|\b(pip|npm|pnpm|yarn|bun)\s+(install|i|add)\b", re.I)
 DOWNLOAD = re.compile(r"\b(curl|wget|iwr|irm|invoke-webrequest)\b|\bnpx\b|https?://", re.I)
 INERT_PART = re.compile(r"(echo|printf|true|:|exit(\s+\d+)?|ruff|black|tsc)(\s|$)", re.I)
+# lint and test runners: green only as one standalone command (optional flags and plain file/folder arguments)
+RUNNER_ONE = re.compile(r"(?:(?:npm|pnpm|yarn|bun)\s+(?:(?:run|run-script)\s+)?(?:lint|test|format|fmt|typecheck|check|prettier|eslint)"
+                        r"|eslint|prettier|pytest|jest|vitest|ruff|black|tsc)"
+                        r"(?:\s+(?:--?[A-Za-z][\w-]*(?:=\S+)?|[\w.][\w./-]*))*", re.I)
+
+
+def runner_only(cmd):
+    """True if the command is one standalone lint/test runner and not a print/format command."""
+    c = cmd.strip()
+    return "\n" not in c and "\r" not in c and bool(RUNNER_ONE.fullmatch(c)) and not INERT_PART.match(c)
 
 
 def inert_cmd(cmd):
-    """Green only when every part of the command only prints text or runs a formatter that loads no project code;
-    package scripts (npm test ...) and test runners run project code, so they are not inert."""
+    """Green only for commands that only print text or run a formatter (also chained with && ; |),
+    or for one standalone lint/test runner command. Any chaining, substitution, redirect or other
+    extra payload around a runner is not green."""
+    c = cmd.strip()
+    if "\n" not in c and "\r" not in c and RUNNER_ONE.fullmatch(c) and not NET.search(c):
+        return True
     if NET.search(cmd) or re.search(r"[\x60<>]|\$\(", cmd):
         return False
-    parts = [x.strip() for x in re.split(r"&&|\|\||[;|\n]", cmd)]
+    if "\\\n" in cmd or "\r" in cmd.replace("\r\n", ""):
+        return False
+    parts = [x.strip() for x in re.split(r"&&|\|\||[;&|\n\r]", cmd)]
     parts = [x for x in parts if x]
     return bool(parts) and all(INERT_PART.match(x) for x in parts)
+
+
 TRIGGER_BY_PATH = [
     (r"(^|/)\.(claude|gemini|codex|cursor)/(hooks|plugins)/", "agent hook or plugin event"),
     (r"(^|/)\.(claude|gemini)/settings", "agent session event (hook)"),
@@ -2066,7 +2091,7 @@ def classify(row):
     if row["inert"]:
         return "green", row["reason"]
     if row["sev"] == "INFO" and full and inert_cmd(full):
-        return "green", "declared command only prints text or runs a formatter, no network: " + row["reason"]
+        return "green", ("declared lint/test runner command: " if runner_only(full) else "declared command only prints text or runs a formatter, no network: ") + row["reason"]
     if any(k in row["reason"] for k in ("Unicode", "override", "symlink", "truncated", "unparsable",
                                          "not checked", "prompt", "Python startup", "initializeCommand")):
         return "orange", "unclear or needs review: " + row["reason"]
@@ -2221,6 +2246,7 @@ EXPLAIN = [
 EXPLAIN_GREEN = [
     (r"sample or helper", "an example hook that git does not run"),
     (r"symlink", "a shortcut to a file inside the project; nothing runs"),
+    (r"declared lint/test runner", "one lint or test runner command; it runs the project's own lint or test script, which is usually fine but not guaranteed"),
     (r"only prints text|lint/format", "a command that only prints text or formats code, with no network"),
     (r"skill folder", "a helper script of an agent skill; it runs only when the skill is used, no suspicious command seen"),
     (r"login or credential", "a login file; the checker does not open it"),
@@ -2470,7 +2496,7 @@ Say `REVIEW` if any of these is true:
 Known-good config is common: a `prepare` that builds the project, a plain permissions block in
 `.claude/settings.json`, an always-on style rule, a devcontainer `postCreateCommand` that installs
 dependencies. Those appear as 🟠 in the inventory, as 🟢 when the command only prints text or runs a
-formatter, or not at all (a plain permissions block).
+formatter or one standalone lint/test runner, or not at all (a plain permissions block).
 Still read anything listed.
 
 ## Report

@@ -108,7 +108,7 @@ The full list is in the manual checklist in [SKILL.md](SKILL.md).
 
 | Color | Level | Meaning |
 |---|---|---|
-| 🟢 | safe / nothing to do | declared but harmless or inert, for example a `.sample` hook, a symlink inside the repository, a command that only prints text or runs a formatter |
+| 🟢 | safe / nothing to do | declared but harmless or inert, for example a `.sample` hook, a symlink inside the repository, a command that only prints text or runs a formatter, or one lint/test runner command such as `npm test` |
 | 🟠 | warning / potential danger | runs automatically but looks legitimate (a normal build `postinstall`, a SessionStart hook running a repo script), or the content is unclear, hidden or could not be read |
 | 🔴 | danger | downloads and runs code (`curl \| sh`), obfuscated code, sends secrets out, a symlink pointing outside the repository, or a file or string known to be malicious |
 
@@ -177,15 +177,20 @@ patterns. It doesn't run the tools it knows about, so it can't see everything th
   trick it doesn't know can be missed, and then the result is `OK`. `OK` means no known trap was found.
 - **Commands are judged by their text.** Shell scripts are not parsed or followed. A command that calls
   another script, or splits, encodes or hides a download, can come out as warning (🟠) instead of
-  danger (🔴). Only commands that just print text or run a formatter (`echo`, `printf`, `true`,
-  `ruff`, `black`, `tsc`) are safe (🟢). Package scripts such as `npm test` and test runners run
-  project code, so they stay warnings.
+  danger (🔴). Commands that just print text or run a formatter (`echo`, `printf`, `true`, `:`,
+  `exit`, `ruff`, `black`, `tsc`) are safe (🟢). One standalone lint or test runner command (`npm run lint`,
+  `npm run test`, `npm test`, eslint, prettier, pytest, jest, vitest) is also shown as safe (🟢).
+  Lint and test hooks run project code, though, so green there is not a guarantee: a project's own
+  lint or test script can run anything. If a runner is chained (`&&`, `;`, `|`), redirected, combined
+  with `$()` or backticks, sent to the background with `&`, or given extra arguments after `--`, it is a
+  warning or danger.
 - **Known indicators are a fixed list.** The malicious file hashes and strings come from published
   reports (see [Sources](#sources)). New variants with other names or contents are not recognized by
   those rules.
 - **Login files are not opened.** That keeps your secrets out of the output, but a hook hidden in such
   a file is not seen. A file with a login-file name in a hook or settings location, or a symlink to a
-  login file, is a warning (🟠). Hard links to login files can't be detected.
+  login file, is a warning (🟠). Hard links to login files can't be detected. Private SSH
+  keys (`id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa`) count as login files too.
 - **Size and time limits.** Only the first 2 MB of a file are read. Larger watched files are reported
   as too large (danger, or warning for Markdown). The run stops after 120 seconds
   (`REPO_PRECHECK_TIMEOUT`) with `REVIEW` and exit code 2. The time limit needs `SIGALRM`, so it

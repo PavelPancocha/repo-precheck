@@ -83,7 +83,8 @@ Login and credential files are not opened, in any mode, also not through a file 
 (or a git `core.hooksPath`) that leads to one: files named `.claude.json`, `.credentials.json`,
 `auth.json`, `oauth_creds.json`, `secrets.json`, `.netrc` / `_netrc`, `.git-credentials`, `.pypirc`,
 `.npmrc`, `credentials` / `credentials.json` / `.toml` / `.yaml`, `.config/gh/hosts.yml`,
-`.docker/config.json`, `.copilot/config.json` and `.gemini/google_accounts.json`. In `remote` mode they
+`.docker/config.json`, `.copilot/config.json`, `.gemini/google_accounts.json` and private SSH keys (`id_rsa`, `id_ed25519`,
+`id_ecdsa`, `id_dsa`). In `remote` mode they
 are not downloaded. They appear in the inventory as 🟢 "login or credential file: not opened on
 purpose". A file with such a name in a hook or settings location (for example `.github/hooks/auth.json`)
 and a symlink to a login file are 🟠, because their content was not checked.
