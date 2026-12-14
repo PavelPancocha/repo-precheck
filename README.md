@@ -6,7 +6,7 @@ always-on editor rules, folder-open tasks, install scripts, git hooks, MCP serve
 Python startup files and symlinks. You get a traffic-light inventory, a plain-language explanation
 of each finding, and one verdict, `OK` or `REVIEW`.
 
-It's built with supply-chain campaigns like AI Hulud in mind. In those, a cloned or opened
+It's built for supply-chain attacks on AI coding setups. In those, a cloned or opened
 repository carries agent or editor configuration that runs a command on your machine. Cloning alone
 runs nothing. Opening the folder in an editor or an AI coding agent can.
 
@@ -28,11 +28,11 @@ flowchart LR
   T --> S
   G --> S
   R --> S
-  S --> F["Look for autorun items and hooks<br/>AI tool hooks and configs, agent rules, VS Code tasks,<br/>install scripts, git hooks, MCP, symlinks,<br/>known AI Hulud indicators"]
+  S --> F["Look for autorun items and hooks<br/>AI tool hooks and configs, agent rules, VS Code tasks,<br/>install scripts, git hooks, MCP, symlinks,<br/>known malicious files and strings"]
   F --> I["Inventory table<br/>one row per item"]
-  I --> C1["🟢 inert or harmless"]
-  I --> C2["🟠 runs automatically, looks legitimate or unclear"]
-  I --> C3["🔴 known indicator, download-and-execute, exfiltration, escape"]
+  I --> C1["🟢 safe / nothing to do"]
+  I --> C2["🟠 warning / potential danger"]
+  I --> C3["🔴 danger"]
   C1 --> V{"Verdict"}
   C2 --> V
   C3 --> V
@@ -83,7 +83,7 @@ gaps.
 - MCP server commands
 - GitHub workflows with known delivery actions
 - symlinks that leave the repository
-- known AI Hulud file hashes and strings
+- known malicious files and strings (file hashes, strings, loader paths) from published supply-chain campaigns
 - deletion of your home folder or of sensitive folders in it (`rm -rf ~`, `rm -rf ~/.ssh`, ...)
 
 A few cases are handled differently:
@@ -98,11 +98,11 @@ The full list is in the manual checklist in [SKILL.md](SKILL.md).
 
 ### Traffic light
 
-| Color | Meaning |
-|---|---|
-| 🟢 | declared but harmless or inert, for example a `.sample` hook, a symlink inside the repository, a lint/format/test command |
-| 🟠 | runs automatically but looks legitimate (a normal build `postinstall`, a SessionStart hook running a repo script), or the content is unclear, hidden or could not be read |
-| 🔴 | an AI Hulud indicator, download-and-execute (`curl \| sh`), obfuscation, secret exfiltration, or a symlink pointing outside the repository |
+| Color | Level | Meaning |
+|---|---|---|
+| 🟢 | safe / nothing to do | declared but harmless or inert, for example a `.sample` hook, a symlink inside the repository, a lint/format/test command |
+| 🟠 | warning / potential danger | runs automatically but looks legitimate (a normal build `postinstall`, a SessionStart hook running a repo script), or the content is unclear, hidden or could not be read |
+| 🔴 | danger | downloads and runs code (`curl \| sh`), obfuscated code, sends secrets out, a symlink pointing outside the repository, or a file or string known to be malicious |
 
 ### Verdict
 
@@ -158,6 +158,12 @@ there.
 | `docs/coverage.md` | which AI coding tools and paths are checked, with sources |
 | `docs/RELEASE.md` | release and tag plan, SHA-256 |
 | `docs/how-it-works.svg`, `.png` | diagram |
+
+## Sources
+
+- Known malicious files and strings: the AIR Research Lab report on the AI Hulud campaign
+  (https://www.air.security/blog-posts/ai-hulud, 10 Dec 2026), one source of the indicators.
+- Paths and settings of the AI coding tools: the tool documentation linked in [docs/coverage.md](docs/coverage.md).
 
 ## License
 

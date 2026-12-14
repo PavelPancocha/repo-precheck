@@ -50,7 +50,7 @@ listed risky keys are checked), **autorun** (a script or config entry the tool r
 
 The checks of the first version stay as they were: VS Code / Cursor / VSCodium tasks, settings and
 keybindings, GitHub Actions workflows, `package.json` lifecycle scripts, `.pnpmfile.cjs`, direnv, mise,
-git hooks and git config, Python startup files, the AI Hulud loader paths, and any `mcp.json` /
+git hooks and git config, Python startup files, the known malware loader paths, and any `mcp.json` /
 `.mcp.json`.
 
 ## Generic fallback (tools not in the table)

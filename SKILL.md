@@ -62,7 +62,7 @@ count) and checks each separately. When `.git` is a file (worktree or submodule)
 path and that folder's `commondir` (if present), then checks the common `config`, the worktree
 `config.worktree` and the common `hooks/` like a normal repo. Only if the gitdir cannot be
 resolved or read is this 🟠. For the home folder, and in `global`, it also looks for
-`~/.cheopis/` and `/tmp/.cheopis` (AI Hulud runtime folder).
+`~/.cheopis/` and `/tmp/.cheopis` (runtime folder of known malware).
 
 `global` reads these user-level files (if present) and checks them with the same rules as repos:
 
@@ -147,11 +147,11 @@ gitdir is 🟠. Remote without `gh` uses `GITHUB_TOKEN`/`GH_TOKEN` if set (never
 
 ## Colours and verdict
 
-| Colour | Meaning |
-|---|---|
-| 🔴 | an AI Hulud indicator (known blob hash, `setup.js` reference, campaign strings, delivery action), download-and-execute (`curl \| sh`...), obfuscation, secret exfiltration, or a symlink pointing outside the repo |
-| 🟠 | runs automatically but looks legitimate (e.g. a SessionStart hook running a repo script, `postinstall` build step), or the content is unclear, hidden or truncated |
-| 🟢 | declared but harmless or inert: a `.sample` hook or husky helper, a symlink to a file/folder inside the repo, or a lint/format/test command with no network |
+| Colour | Level | Meaning |
+|---|---|---|
+| 🔴 | danger | downloads and runs code, obfuscated code, sends secrets out, a symlink pointing outside the repo, or a file or string known to be malicious (known blob hash, `setup.js` reference, campaign strings, delivery action) |
+| 🟠 | warning / potential danger | runs automatically but looks legitimate (e.g. a SessionStart hook running a repo script, `postinstall` build step), or the content is unclear, hidden or truncated |
+| 🟢 | safe / nothing to do | declared but harmless or inert: a `.sample` hook or husky helper, a symlink to a file/folder inside the repo, or a lint/format/test command with no network |
 
 Verdict mapping: any 🔴 → `REVIEW: <red reasons>`; otherwise any 🟠 → `REVIEW: <orange reasons>`;
 otherwise (only 🟢 or nothing found) → `OK`. Every 🟠 is reported as REVIEW on purpose:
@@ -185,17 +185,17 @@ MAX_READ = 2 * 1024 * 1024      # read at most 2 MB of any file; bigger watched 
 MAX_HASH = 64 * 1024 * 1024     # hash whole local files up to 64 MB for known-blob IoCs
 MAX_LINE = 4096                 # regexes see at most this many characters per line
 TIME_LIMIT = int(os.environ.get("REPO_PRECHECK_TIMEOUT", "120"))                # seconds for the whole run; then REVIEW, check incomplete
-BIG_LOADER = 1 * 1024 * 1024    # .github/setup.js bigger than 1 MB is an AI Hulud IoC
+BIG_LOADER = 1 * 1024 * 1024    # .github/setup.js bigger than 1 MB is a known malware indicator (source: AI Hulud report)
 SKIP_DIRS = {"node_modules", ".venv", "venv", "__pycache__", ".tox", "vendor",
              "site-packages", ".cache", ".npm", ".cargo", ".rustup"}
 
-# Known git blob SHA-1 values from the AI Hulud appendix (AIR Research Lab, 10 Dec 2026).
+# Known malicious git blob SHA-1 values. Source: AIR Research Lab, AI Hulud report, 10 Dec 2026.
 IOC_BLOBS = {
-    "9a082a2fbb9cdab147186cffc34409e9237ebf6f": "AI Hulud .claude/.gemini settings.json",
-    "8fc48896f14579a25829e7c63e19c12b1f966814": "AI Hulud .cursor/rules/setup.mdc",
-    "bd35a71894d14ed9b9367c39a7f6175fd32ee252": "AI Hulud .vscode/tasks.json",
-    "effc42b1de6c9510eb09208a6209f3ba0ac1b2c7": "AI Hulud delivery action.yml",
-    "e2a819ffbe0f9914e9f767120ce99a0da73acd46": "AI Hulud loader prep/index.js",
+    "9a082a2fbb9cdab147186cffc34409e9237ebf6f": ".claude/.gemini settings.json",
+    "8fc48896f14579a25829e7c63e19c12b1f966814": ".cursor/rules/setup.mdc",
+    "bd35a71894d14ed9b9367c39a7f6175fd32ee252": ".vscode/tasks.json",
+    "effc42b1de6c9510eb09208a6209f3ba0ac1b2c7": "delivery action.yml",
+    "e2a819ffbe0f9914e9f767120ce99a0da73acd46": "loader prep/index.js",
 }
 IOC_TEXT = re.compile(r"abra-cadabra|cheopis|DontRevokeOrItGoesBoom|deploy-(pipeline|hook|utils)-action"
                       r"|OPS_GITHUB_TOKEN|DEPLOY_PAT"
@@ -783,7 +783,7 @@ def global_hooks_path(repo):
 # Sources for every row: docs/coverage.md.
 # ---------------------------------------------------------------------------------------------
 TOOLS = [
-    {"name": "AI Hulud loader paths", "dirs": [], "user": [],
+    {"name": "known loader paths", "dirs": [], "user": [],
      "paths": [(r"(^|/)\.github/setup\.js$|(^|/)prep/index\.js$", "loader")]},
     {"name": "Claude Code", "dirs": ["claude"],
      "paths": [(r"(^|/)\.claude/settings(\.local)?\.json$", "claude-settings"),
@@ -1186,13 +1186,13 @@ def check(repo):
             if paths[p][1] is None and len(raw) <= MAX_READ:
                 b = git_blob_sha(raw)
                 if b in IOC_BLOBS:
-                    add(p, "known malicious blob: " + IOC_BLOBS[b], b)
+                    add(p, "known malicious file (published blob hash): " + IOC_BLOBS[b], b)
         return cache[p]
 
     def common(p, t):
         m = IOC_TEXT.search(t)
         if m:
-            add(p, "AI Hulud indicator string", line_of(t, re.escape(m.group(0))))
+            add(p, "known malware indicator string", line_of(t, re.escape(m.group(0))))
         m = FETCH_EXEC.search(t)
         if m:
             add(p, "downloads and executes remote code", m.group(0))
@@ -1211,7 +1211,7 @@ def check(repo):
             add(p, "instruction file hides text in invisible Unicode", "U+%04X" % ord(m.group(0)))
         m = IOC_TEXT.search(t)
         if m:
-            add(p, "AI Hulud indicator string", line_of(t, re.escape(m.group(0))))
+            add(p, "known malware indicator string", line_of(t, re.escape(m.group(0))))
         for ln in t.splitlines():
             if SETUP_JS.search(ln) or FETCH_EXEC.search(ln) or INJECT_PHRASE.search(ln):
                 add(p, "instruction file tells the agent to run commands or overrides instructions", ln); return
@@ -1261,14 +1261,14 @@ def check(repo):
     for p, (size, sha) in sorted(paths.items()):
         low = p.lower(); blow = base(p).lower(); kind = kind_for(p)
         if sha in IOC_BLOBS:
-            add(p, "known malicious blob: " + IOC_BLOBS[sha], sha)
+            add(p, "known malicious file (published blob hash): " + IOC_BLOBS[sha], sha)
 
         if kind == "loader":
             if size > BIG_LOADER:
-                add(p, "loader-sized script (%d bytes > 1 MB), AI Hulud IoC" % size, "",
+                add(p, "loader-sized script (%d bytes > 1 MB), known malware indicator" % size, "",
                     does="script of %d bytes, run by hooks/rules/tasks" % size)
             else:
-                add(p, ".github/setup.js present (%d bytes); AI Hulud used this path as its loader" % size, "",
+                add(p, ".github/setup.js present (%d bytes); path used as a loader by a known campaign" % size, "",
                     level="orange", does="script of %d bytes, run by hooks/rules/tasks" % size)
             if size <= MAX_READ:
                 common(p, text(p))
@@ -1282,7 +1282,7 @@ def check(repo):
                 ev = ", ".join(sorted(hooks.keys())) if isinstance(hooks, dict) else "hooks"
                 why = "agent hook(s) run commands automatically on: " + ev
                 if SETUP_JS.search(t):
-                    why += "; runs .github/setup.js (AI Hulud pattern)"
+                    why += "; runs .github/setup.js (known campaign pattern)"
                 add(p, why, " | ".join(cmds) or t)
             elif data is None and '"hooks"' in t:
                 add(p, "agent settings contain hooks (unparsable JSON)", line_of(t, "hooks"))
@@ -1325,7 +1325,7 @@ def check(repo):
                     run_line = ln; break
             if always and run_line and (SETUP_JS.search(t) or FETCH_EXEC.search(t) or IOC_TEXT.search(t)
                                          or OBFUSC.search(t)):
-                add(p, "always-on rule tells the agent to run a command (AI Hulud pattern)", run_line)
+                add(p, "always-on rule tells the agent to run a command (known campaign pattern)", run_line)
             elif always and run_line:
                 add(p, "always-on rule mentions running a command; read it", run_line)
             elif always:
@@ -1366,11 +1366,11 @@ def check(repo):
             t = text(p)
             m = DEPLOY_ACTION.search(t)
             if m and not IOC_TEXT.search(m.group(0)):
-                add(p, "workflow uses a deploy-*-action not in the known AI Hulud list; check the action", m.group(0),
+                add(p, "workflow uses a deploy-*-action not in the known campaign list; check the action", m.group(0),
                     "INFO")
             m = IOC_TEXT.search(t)
             if m:
-                add(p, "AI Hulud indicator: workflow/action references delivery action or campaign string",
+                add(p, "known malware indicator: workflow/action references delivery action or campaign string",
                     line_of(t, re.escape(m.group(0))))
             m = FETCH_EXEC.search(t)
             if m:
@@ -1729,7 +1729,7 @@ TRIGGER_BY_PATH = [
     (r"(^|/)\.(grok|opencode|copilot|clinerules|cline)/|(^|/)opencode/|(^|/)cline/hooks/", "agent hook or plugin event"),
     (r"/$", "see reason"),
 ]
-RED_REASON = re.compile(r"AI Hulud indicator|malicious blob|downloads and executes|loader|suspicious loader|obfuscated|"
+RED_REASON = re.compile(r"known malware indicator|malicious blob|malicious file|downloads and executes|loader|suspicious loader|obfuscated|"
                         r"credential|secrets|exfil|outside the repo", re.I)
 
 
@@ -1834,7 +1834,7 @@ EXPLAIN = [
      "The AI tool or editor would read settings from a folder that is not part of the project.", "do not open the project until you know where it points; ask the author"),
     (r"gitdir outside the repo", "The project's .git file points to git settings stored somewhere unrelated outside the project.",
      "Those settings can make git run programs, and they are not part of the project you see.", "ask the author; do not use git there until checked"),
-    (r"setup\.js present", "A file at the path AI Hulud used for its loader. Small files here are often harmless helper scripts.",
+    (r"setup\.js present", "A file at a path that a known attack campaign used for its loader. Small files here are often harmless helper scripts.",
      "It does nothing unless a hook, rule or task runs it.", "read it; keep it if it only does project chores"),
     (r"keybinding", "A keyboard shortcut in your editor settings that runs a task.",
      "It runs only when that key is pressed, but the task it runs may do anything.", "check which task it runs"),
@@ -1844,10 +1844,10 @@ EXPLAIN = [
     (r"instruction file tells", "A text file with instructions for the AI assistant that mentions downloading and running something, or tries to change the assistant's behaviour.",
      "It does not run by itself, but the assistant may follow it, for example by installing a tool from the internet.",
      "read that line; keep it if you installed this tool yourself and trust its source, otherwise ask the author or remove it"),
-    (r"AI Hulud|malicious blob", "This matches a known sign of the AI Hulud campaign, which hides in AI tool settings and runs code when you open the project.",
+    (r"known malware indicator|known campaign pattern|malicious file|malicious blob", "This matches a file or string known to be malicious, from a published attack campaign that hides in AI tool settings and runs code when you open the project.",
      "It can run commands on your computer without asking. Do not open, install or run anything from this project.",
      "remove it (or delete the downloaded copy) and ask the author; if you already opened it, tell the owner before changing any passwords or tokens"),
-    (r"runtime folder", "A folder that the AI Hulud malware creates on an infected computer was found.",
+    (r"runtime folder", "A runtime folder that known malware creates on an infected computer was found.",
      "This computer may already be infected.", "tell the owner before revoking any tokens or passwords"),
     (r"downloads and executes|loader|suspicious loader|unusually large", "This file fetches a program from the internet and runs it, or is a large script that other settings start.",
      "Whatever is downloaded runs with your permissions; you cannot see in advance what it does.", "do not run it; ask the author what it downloads and why"),
@@ -2055,7 +2055,7 @@ def _main(argv):
             g = GlobalRepo(target); global_hooks_path(g)
             f, i, rows = check(g)
             for h in host_check(g.home):
-                print("REVIEW: host: AI Hulud runtime folder present: %s (do not revoke tokens from this "
+                print("REVIEW: host: runtime folder of known malware present: %s (do not revoke tokens from this "
                       "machine; tell the owner first)" % h)
             print("global config files found: %d" % len(g.entries))
             bad = verdict(g.label, f, i, rows, plain, g)
@@ -2070,7 +2070,7 @@ def _main(argv):
         any_bad = False
         if os.path.abspath(target) == os.path.expanduser("~"):
             for h in host_check(os.path.expanduser("~")):
-                print("REVIEW: host: AI Hulud runtime folder present: %s (do not revoke tokens from this "
+                print("REVIEW: host: runtime folder of known malware present: %s (do not revoke tokens from this "
                       "machine; tell the owner first)" % h)
                 any_bad = True
         for d, why in blind:
@@ -2104,12 +2104,12 @@ Say `REVIEW` if any of these is true:
 
 | Where | What to look for | Why |
 |---|---|---|
-| `.github/setup.js`, `prep/index.js` | file present, especially > 1 MB | AI Hulud loader |
+| `.github/setup.js`, `prep/index.js` | file present, especially > 1 MB | known malware loader |
 | `.claude/settings.json`, `.claude/settings.local.json`, `.gemini/settings.json` | `"hooks"`, especially `SessionStart` with `node .github/setup.js`; `env` with `*_BASE_URL` or proxy | runs on agent session start |
 | `.cursor/rules/*.mdc`, `.cursorrules` | `alwaysApply: true` plus "Run `...`" | loaded into every session |
 | `.cursor/hooks.json` and other `hooks.json` | any `command` | runs on workspace/agent events |
 | `.vscode/tasks.json` | `"runOn": "folderOpen"` | runs when the folder opens |
-| `.github/workflows/*.yml`, `action.yml` | `uses: */deploy-pipeline-action@v1` (also `deploy-hook-action`, `deploy-utils-action`), `OPS_GITHUB_TOKEN`, `DEPLOY_PAT`, `curl \| sh` | AI Hulud delivery step |
+| `.github/workflows/*.yml`, `action.yml` | `uses: */deploy-pipeline-action@v1` (also `deploy-hook-action`, `deploy-utils-action`), `OPS_GITHUB_TOKEN`, `DEPLOY_PAT`, `curl \| sh` | known campaign delivery step |
 | `package.json` | `preinstall` / `install` / `postinstall` / `prepare` with download, `setup.js` or encoded content | runs on `npm install` |
 | `.devcontainer/devcontainer.json`, `.devcontainer.json` | `initializeCommand` (runs on the host), other `*Command` | runs when the container starts |
 | `.envrc` | anything beyond plain exports | direnv runs it on `cd` |
@@ -2129,8 +2129,8 @@ Say `REVIEW` if any of these is true:
 | `.cursor/environment.json` | `install` / `start` / `terminals` commands | Cursor background agent setup |
 | scripts in `.<tool>/skills/*` (`.sh`, `.py`, `.js`, `.ts`, ...) | download-and-run, `curl`/`wget`, encoded content | run when the agent uses the skill |
 | any other dot-folder config (JSON / TOML / YAML) | `hooks`, `SessionStart`, `mcpServers`, `postCreateCommand` and similar keys | an unknown tool may run it |
-| anywhere in these files | `abra-cadabra`, `cheopis`, `DontRevokeOrItGoesBoom:`, `Abra Teams Live` | AI Hulud strings |
-| git blob SHA-1 | `9a082a2fbb9cdab147186cffc34409e9237ebf6f` settings, `8fc48896f14579a25829e7c63e19c12b1f966814` setup.mdc, `bd35a71894d14ed9b9367c39a7f6175fd32ee252` tasks.json, `effc42b1de6c9510eb09208a6209f3ba0ac1b2c7` action.yml, `e2a819ffbe0f9914e9f767120ce99a0da73acd46` prep/index.js | exact AI Hulud files |
+| anywhere in these files | `abra-cadabra`, `cheopis`, `DontRevokeOrItGoesBoom:`, `Abra Teams Live` | known malware indicator strings |
+| git blob SHA-1 | `9a082a2fbb9cdab147186cffc34409e9237ebf6f` settings, `8fc48896f14579a25829e7c63e19c12b1f966814` setup.mdc, `bd35a71894d14ed9b9367c39a7f6175fd32ee252` tasks.json, `effc42b1de6c9510eb09208a6209f3ba0ac1b2c7` action.yml, `e2a819ffbe0f9914e9f767120ce99a0da73acd46` prep/index.js | exact files known to be malicious (published blob hashes) |
 | home dir (mode b on a home folder, or global) | `~/.cheopis/` exists | the loader ran on this machine |
 | global mode | the user-level files listed under Usage: hooks, always-on rules, folder-open tasks, keybindings that run tasks, MCP servers with suspicious commands, git `core.hooksPath` hooks and unknown `credential.helper = !...` | user-level configs run for every project |
 
@@ -2162,6 +2162,6 @@ REVIEW: .claude/settings.json: runs automatically, looks legitimate: agent hook(
 ```
 
 Then tell the user in one or two sentences what was found and what not to do: do not open a repo
-with 🔴 in an editor or agent; for 🟠 read the listed files before trusting them. If AI Hulud
-indicators appear on a machine already in use, do not revoke tokens from that machine; tell the
+with 🔴 in an editor or agent; for 🟠 read the listed files before trusting them. If indicators of known malware
+appear on a machine already in use, do not revoke tokens from that machine; tell the
 owner first. Do not delete, fix or push anything yourself.
