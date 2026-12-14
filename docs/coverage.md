@@ -70,7 +70,8 @@ git hooks and git config, Python startup files, the known malware loader paths, 
   `*.lock.json`, `*-lock.yaml`, ...; other names that merely contain "lock" are checked), `tsconfig*.json`, pre-commit and lefthook
   configs, and the dot-folders of CI systems and editors (`.github`, `.gitlab`, `.circleci`, `.idea`,
   `.vscode`, `.husky`, `.yarn`, `.storybook`, ...). Ordinary CI workflows keep their existing checks.
-- A file that is the target of a symlink in the repo is checked through the link, not again here.
+- A symlink does not suppress checks on its target under the target's own name. Size limits apply
+  to the resolved file.
 - Hidden or agent-named top-level files are candidates too, including `agent.json`, `mcp-servers.json` and
   `hooks.json`.
 - A candidate over 512 KB is 🟠 "too large to check" (it is not read). Folders whose name contains
@@ -81,11 +82,11 @@ git hooks and git config, Python startup files, the known malware loader paths, 
 
 Login and credential files are not opened, in any mode, also not through a file or folder symlink
 (or a git `core.hooksPath`) that leads to one: files named `.claude.json`, `.credentials.json`,
-`auth.json`, `oauth_creds.json`, `secrets.json`, `.netrc` / `_netrc`, `.git-credentials`, `.pypirc`,
+`auth.json`, `oauth_creds.json`, `secrets.json`, `.netrc` / `_netrc`, `.git-credentials`, `.pypirc`, `.env`, `.env.*`,
 `.npmrc`, `credentials` / `credentials.json` / `.toml` / `.yaml`, `.config/gh/hosts.yml`,
 `.docker/config.json`, `.copilot/config.json`, `.gemini/google_accounts.json` and private SSH keys (`id_rsa`, `id_ed25519`,
 `id_ecdsa`, `id_dsa`). In `remote` mode they
-are not downloaded. They appear in the inventory as 🟢 "login or credential file: not opened on
+are not downloaded. When selected, they appear in the inventory as 🟢 "login or credential file: not opened on
 purpose". A file with such a name in a hook or settings location (for example `.github/hooks/auth.json`)
 and a symlink to a login file are 🟠, because their content was not checked.
 
