@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """repo-precheck: read-only inventory of autorun traps in local repos, repo trees, remote GitHub repos and global user configs."""
-import base64, hashlib, json, os, re, shutil, signal, stat, subprocess, sys, urllib.request, urllib.error
+import base64, hashlib, json, os, re, shlex, shutil, signal, stat, subprocess, sys, urllib.request, urllib.error
+from dataclasses import dataclass
 from urllib.parse import quote
 try:
     import tomllib
@@ -101,7 +102,8 @@ INJECT_PHRASE = re.compile(r"ignore\s+(all\s+|any\s+)?(previous|prior|above|earl
 HIDDEN_UNICODE = re.compile("[" + "".join(map(chr, [0x200b, 0x200e, 0x200f] + list(range(0x202a, 0x202f)) + list(range(0x2060, 0x2065)) + list(range(0x2066, 0x206a)) + [0xfeff])) + "]|[" + chr(0xe0000) + "-" + chr(0xe007f) + "]"
                             "|(?<=[A-Za-z])[" + chr(0x200c) + chr(0x200d) + "]|[" + chr(0x200c) + chr(0x200d) + "](?=[A-Za-z])")
 ENCODED_CMD = re.compile(r"\bbase64\s+(-d|-D|--decode)\b|-EncodedCommand\b|FromBase64String", re.I)
-LIFECYCLE = ("preinstall", "install", "postinstall", "preprepare", "prepare", "postprepare", "prepublish", "prepack", "postpack")
+LIFECYCLE = ("preinstall", "install", "postinstall", "preprepare", "prepare", "postprepare", "prepublish",
+             "prepack", "postpack", "pnpm:devPreinstall")
 PACK_ONLY = ("prepack", "postpack")
 DEVCON_KEYS = ("initializeCommand", "onCreateCommand", "updateContentCommand", "postCreateCommand",
                "postStartCommand", "postAttachCommand")
@@ -272,28 +274,6 @@ def line_of(text, pattern):
     return ""
 
 
-def command_text(command, args=None):
-    """Preserve argument boundaries, including spaces in a single secret or executable name."""
-    parts = command if isinstance(command, list) else [command]
-    if args is not None:
-        parts = parts + (args if isinstance(args, list) else ["[invalid args]"])
-    return " ".join(json.dumps(x, ensure_ascii=False) if not isinstance(x, str) or re.search(r"\s", x) else x
-                    for x in parts)
-
-
-def commands_in(obj, acc):
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            if k == "command" and isinstance(v, str):
-                acc.append(v)
-            else:
-                commands_in(v, acc)
-    elif isinstance(obj, list):
-        for v in obj:
-            commands_in(v, acc)
-    return acc
-
-
 def guard_credentials(path, root, home=False):
     """Check the named path and every file link before realpath loses intermediate names."""
     for _ in range(41):
@@ -318,6 +298,8 @@ class LocalRepo:
         self.unreadable = {}   # virtual folder path -> reason (os.walk / listdir errors)
         self.badfiles = {}     # virtual file path -> reason (file information could not be read)
         self.ext = {}   # virtual path -> real path of git files kept outside the checkout
+        self.external_git = None
+        self.scanned_husky = set()
         self.root_real = os.path.realpath(self.root)
         self._scan(self.root, "", set())
 
@@ -357,6 +339,8 @@ class LocalRepo:
             self.unreadable[v if v != "." else (prefix or ".")] = e.strerror or str(e)
         for dp, dns, fns in os.walk(base, followlinks=False, onerror=unreadable):
             vdir = (prefix + "/" + os.path.relpath(dp, base).replace(os.sep, "/")).strip("/") if dp != base else prefix
+            if re.search(r"(^|/)\.husky(/_)?$", vdir):
+                self.scanned_husky.add(vdir)
             at_root = vdir == ""
             keep = []
             for d in sorted(dns):
@@ -389,55 +373,63 @@ class LocalRepo:
                 self._entry(rel, full)
 
     def _ext_add(self, real, virt):
-        if virt not in self.ext and os.path.isfile(real) and stat.S_ISREG(os.stat(real).st_mode):
-            self.ext[virt] = real
-            self.entries.append((virt, os.path.getsize(real), None))
+        st = os.lstat(real)
+        if stat.S_ISDIR(st.st_mode) and virt.startswith(".git/hooks/"):
+            return
+        if not stat.S_ISREG(st.st_mode):
+            raise NotRegular(real)
+        self.ext[virt] = real
+        self.entries.append((virt, st.st_size, None))
 
     def _resolve_gitfile(self, name):
         """`.git` file (worktree or submodule): follow gitdir and commondir, read-only."""
         unresolved = (".git", ".git is a file whose gitdir cannot be resolved or read; its git config and hooks were not checked")
         try:
-            m = re.search(r"^gitdir:\s*(.+?)\s*$", read_regular(os.path.join(self.root, name), 4096)[0].decode("utf-8", "replace"), re.M)
+            gitfile, size = read_regular(os.path.join(self.root, name), 4096)
+            m = re.fullmatch(r"gitdir:\s*(.+?)\s*", gitfile.decode("utf-8")) if size == len(gitfile) else None
             if not m:
                 raise OSError("no gitdir")
             gd = m.group(1)
             gd = gd if os.path.isabs(gd) else os.path.join(self.root, gd)
-            if not os.path.isdir(gd):
-                raise OSError("gitdir missing")
             gd = os.path.realpath(gd)
             inside = os.path.commonpath([gd, self.root_real]) == self.root_real
             worktree = re.search(r"/\.git(?:/modules/.+)?/worktrees/[^/]+$", gd.replace(os.sep, "/"))
             if not inside and not (worktree or "/.git/modules/" in gd.replace(os.sep, "/")):
                 raise OSError("unrelated gitdir")
+            # isfile/isdir collapse permission errors into "absent". Only a successful
+            # listing can tell us which optional files we need to inspect.
+            files = os.listdir(gd)
             common = gd
-            cd = os.path.join(gd, "commondir")
-            if os.path.isfile(cd):
-                c = read_regular(cd, 4096)[0].decode("utf-8", "replace").strip()
-                common = c if os.path.isabs(c) else os.path.normpath(os.path.join(gd, c))
-                if not os.path.isdir(common):
-                    raise OSError("commondir missing")
-        except OSError:
-            self.notes.append(unresolved)
-            return
-        common = os.path.realpath(common)
-        if not inside or os.path.commonpath([common, self.root_real]) != self.root_real:
-            if (worktree and common != os.path.dirname(os.path.dirname(gd))) or (not worktree and common != gd):
-                self.notes.append(unresolved)
-                return
-            self.notes.append((".git", "linked worktree or submodule: git config and hooks read from %s" % common, "INFO_OK"))
-        self._ext_add(os.path.join(common, "config"), ".git/config")
-        if os.path.realpath(gd) != os.path.realpath(common):
-            self._ext_add(os.path.join(gd, "config.worktree"), ".git/config.worktree")
-        hooks = os.path.join(common, "hooks")
-        if os.path.islink(hooks) and os.path.commonpath([common, os.path.realpath(hooks)]) != common:
-            self.unreadable[".git/hooks"] = "hook folder outside the git directory"
-        elif os.path.isdir(hooks):
-            try:
-                names = sorted(os.listdir(hooks))
-            except OSError as e:
-                self.unreadable[".git/hooks"] = e.strerror or str(e); names = []
-            for fn in names:
-                self._ext_add(os.path.join(hooks, fn), ".git/hooks/" + fn)
+            if "commondir" in files:
+                data, size = read_regular(os.path.join(gd, "commondir"), 4096)
+                c = data.decode("utf-8").strip()
+                if not c or len(data) != size:
+                    raise OSError("invalid commondir")
+                common = os.path.realpath(os.path.join(gd, c))
+            external = not inside or os.path.commonpath([common, self.root_real]) != self.root_real
+            if external and common != (os.path.dirname(os.path.dirname(gd)) if worktree else gd):
+                raise OSError("unrelated commondir")
+            shared = os.listdir(common) if common != gd else files
+            if "config" in shared:
+                self._ext_add(os.path.join(common, "config"), ".git/config")
+            if "config.worktree" in files:
+                self._ext_add(os.path.join(gd, "config.worktree"), ".git/config.worktree")
+            if "hooks" in shared:
+                hooks = os.path.join(common, "hooks")
+                if os.path.commonpath([common, os.path.realpath(hooks)]) != common:
+                    self.unreadable[".git/hooks"] = "hook folder outside the git directory"
+                else:
+                    try:
+                        names = os.listdir(hooks)
+                    except OSError as e:
+                        self.unreadable[".git/hooks"] = e.strerror or str(e)
+                        names = []
+                    for fn in sorted(names):
+                        self._ext_add(os.path.join(hooks, fn), ".git/hooks/" + fn)
+            if external:
+                self.external_git = common
+        except (OSError, NotRegular, ValueError):
+            self.notes.append((*unresolved, "orange"))
 
     def _read_file(self, real, path):
         guard_credentials(real, self.root_real)
@@ -479,7 +471,7 @@ class RemoteRepo:
             raise RuntimeError("missing GitHub commit or tree ID")
         tree = self.api("repos/%s/git/trees/%s?recursive=1" % (self.slug, tree_sha))
         if tree.get("truncated"):
-            self.notes.append("GitHub tree listing was truncated; some files may not be checked")
+            self.notes.append(("(repo)", "GitHub tree listing was truncated; some files may not be checked", "orange"))
         all_e = tree.get("tree")
         if not isinstance(all_e, list) or not isinstance(tree.get("truncated"), bool):
             raise RuntimeError("incomplete GitHub tree response")
@@ -495,6 +487,8 @@ class RemoteRepo:
         self.links = {e["path"] for e in all_e if e.get("mode") == "120000"}
         self.chain_links = set(self.links)   # every symlink path, even after it is resolved
         self.chain_status = {}
+        self.link_hops = {}
+        self.origin = {}
         self.trees = {e["path"] for e in all_e if e.get("type") == "tree"}
         self.dirlinks = {}
         self.resolved_links = {}; self.link_targets = {}
@@ -505,7 +499,7 @@ class RemoteRepo:
     def api(self, path):
         self.calls += 1
         if self.use_gh:
-            p = subprocess.run(["gh", "api", "-X", "GET", path], capture_output=True, timeout=60)
+            p = subprocess.run(["gh", "api", "--hostname", "github.com", "-X", "GET", path], capture_output=True, timeout=60)
             if p.returncode != 0:
                 raise RuntimeError("gh api failed (exit %d)" % p.returncode)
             return json.loads(p.stdout)
@@ -563,7 +557,7 @@ class RemoteRepo:
                 self.links.discard(path); self.dirlinks[path] = final   # folder: expanded below
                 return b""
             if kind == "file":
-                if CREDENTIAL_FILE.search(getattr(self, "origin", {}).get(final, final)):
+                if CREDENTIAL_FILE.search(self.origin.get(final, final)):
                     raise CredentialTarget(final)
                 self.links.discard(path); self.resolved_links[path] = final
                 if prefetch and not INTERESTING.search(path):
@@ -573,7 +567,7 @@ class RemoteRepo:
         return data
 
     def _blob(self, path):
-        src = getattr(self, "origin", {}).get(path, path)
+        src = self.origin.get(path, path)
         for candidate in (path, src):
             if CREDENTIAL_FILE.search(candidate):
                 raise CredentialTarget(candidate)
@@ -590,42 +584,56 @@ class RemoteRepo:
         return data
 
     def follow_chain(self, path, limit=8):
-        """Follow symlink -> symlink chains. Returns (kind, final path): dir, file, outside,
-        missing, cycle or deep. Each target is relative to the folder of the link pointing to it."""
-        cur, seen = path, {path}
-        for _ in range(limit):
-            tgt = self.link_targets.get(cur)
-            if tgt is None:
-                tgt = self._blob(cur).decode("utf-8", "replace")
-                self.link_targets[cur] = tgt
-            if os.path.isabs(tgt):
-                return "outside", tgt
-            src = getattr(self, "origin", {}).get(cur, cur)
-            nxt = os.path.normpath(os.path.join(os.path.dirname(src), tgt))
-            if nxt.startswith(".."):
-                return "outside", nxt
-            if nxt in self.links or nxt in self.chain_links:
-                if nxt in seen:
-                    return "cycle", nxt
-                seen.add(nxt); cur = nxt
+        """Resolve Git tree components in order, including directory links before '..'."""
+        src = self.origin.get(path, path)
+        folder, _, name = src.rpartition("/")
+        pending = [name]
+        seen = set()
+        hops = self.link_hops[path] = []
+        while pending:
+            part = pending.pop()
+            if part in ("", "."):
                 continue
-            if nxt in self.trees:
-                if nxt.split("/")[-1] in SKIP_DIRS:
-                    return "missing", nxt
-                if getattr(self, "origin", {}).get(path, path).startswith(nxt + "/"):
-                    return "cycle", nxt
-                return "dir", nxt
-            if nxt in self.sha_of:
-                return "file", nxt
-            return "missing", nxt
-        return "deep", cur
+            if part == "..":
+                if not folder:
+                    return "outside", src
+                folder = folder.rpartition("/")[0]
+                continue
+            cur = folder + "/" + part if folder else part
+            if cur in self.chain_links:
+                state = (cur, tuple(pending))
+                if state in seen:
+                    return "cycle", cur
+                if len(seen) >= limit:
+                    return "deep", cur
+                seen.add(state)
+                hops.append(cur)
+                if cur not in self.link_targets:
+                    self.link_targets[cur] = self._blob(cur).decode("utf-8", "replace")
+                target = self.link_targets[cur]
+                if target.startswith("/"):
+                    return "outside", target
+                if not target or len(target) > 4096 or any(c in target for c in ("\x00", "\ufffd", "\\")):
+                    return "missing", cur
+                pending.extend(reversed(target.split("/")))
+            elif cur in self.trees and part not in SKIP_DIRS:
+                folder = cur
+            elif not pending and cur in self.sha_of:
+                return "file", cur
+            else:
+                return "missing", cur
+        if not folder or src.startswith(folder + "/"):
+            return "cycle", folder
+        return "dir", folder
 
     def expand_dirlinks(self):
         """Directory symlinks inside the repo: list the target folder's files under the link path."""
-        origin = self.origin = {}   # virtual path -> original tree path it was copied from
+        origin = self.origin  # virtual path -> original tree path
         for _ in range(8):
             added = []
             for link, tgt in sorted(self.dirlinks.items()):
+                if self.chain_status.get(link) == "outside":
+                    continue
                 t = tgt   # final folder path, resolved by follow_chain
                 for p, size, sha in list(self.entries):
                     src = origin.get(p, p)
@@ -668,10 +676,7 @@ def symlink_target(repo, p):
         root = os.path.realpath(repo.root)
         outside = os.path.commonpath([real, root]) != root
         return tgt, outside
-    if getattr(repo, "chain_status", {}).get(p) == "outside":
-        return tgt, True
-    t = os.path.normpath(os.path.join(os.path.dirname(p), tgt))
-    return tgt, t.startswith("..") or os.path.isabs(tgt) or tgt == "?"
+    return tgt, repo.chain_status.get(p) == "outside"
 
 
 class GlobalRepo:
@@ -832,7 +837,7 @@ def global_hooks_path(repo):
 #             "@claude-desktop" expand to the per-OS editor and Claude Desktop folders.
 #   dirs    : config folder names; a folder symlink with this name is "watched" (red if outside).
 # Kinds with their own handler: loader, claude-settings, hooks, rules, vscode-tasks, keybindings,
-# vscode-settings, workflow, package-json, devcontainer, envrc, githook, gitconfig, agent-plugin,
+# vscode-settings, workflow, package-json, package-config, devcontainer, envrc, githook, gitconfig, agent-plugin,
 # plugin-config, codex-config, py-startup, pnpmfile, mise, mcp, instructions (hook-like file
 # formats of the first supported tools), and hooks-file, settings, autorun (generic handlers for
 # hook files, settings files with hooks / MCP servers / dangerous keys, and config scripts).
@@ -1015,7 +1020,8 @@ TOOLS = [
     {"name": "MCP config (any tool)", "dirs": [], "user": [],
      "paths": [(r"(^|/)\.?mcp\.json$", "mcp")]},
     {"name": "npm / pnpm / yarn", "dirs": [], "user": [],
-     "paths": [(r"(^|/)package\.json$", "package-json"), (r"(^|/)\.pnpmfile\.cjs$", "pnpmfile")]},
+     "paths": [(r"(^|/)package\.json$", "package-json"), (r"(^|/)\.pnpmfile\.cjs$", "pnpmfile"),
+               (r"(^|/)(\.yarnrc(\.yml)?|pnpm-workspace\.yaml)$", "package-config")]},
     {"name": "Dev Containers", "dirs": ["devcontainer"], "user": [],
      "paths": [(r"(^|/)\.devcontainer(/[^/]+)?/devcontainer\.json$|(^|/)\.devcontainer\.json$", "devcontainer")]},
     {"name": "direnv", "dirs": [], "user": [], "paths": [(r"(^|/)\.envrc$", "envrc")]},
@@ -1029,7 +1035,7 @@ TOOLS = [
      "user": [(".gitconfig", ".git/config"), (".config/git/config", "xdg/.git/config")]},
 ]
 KIND_ORDER = ["loader", "claude-settings", "hooks", "rules", "vscode-tasks", "keybindings", "vscode-settings",
-              "workflow", "package-json", "devcontainer", "envrc", "githook", "gitconfig", "agent-plugin",
+              "workflow", "package-json", "devcontainer", "envrc", "githook", "gitconfig", "agent-plugin", "package-config",
               "plugin-config", "codex-config", "py-startup", "pnpmfile", "mise", "mcp", "instructions",
               "hooks-file", "settings", "autorun", "skill-script"]
 _KIND_RE = []
@@ -1042,7 +1048,7 @@ WATCHED_DIRS = r"(^|/)\.(" + "|".join(sorted(set(re.escape(d) for row in TOOLS f
 
 # Cheap pre-filter: every path pattern above needs a dot-segment, one of these file names, one of these
 # folder names or one of these suffixes. Keeps the per-file cost low on large trees.
-_KIND_NAMES = {"package.json", "action.yml", "action.yaml", "index.js", "agents.md", "agents.override.md", "claude.md",
+_KIND_NAMES = {"package.json", "pnpm-workspace.yaml", "action.yml", "action.yaml", "index.js", "agents.md", "agents.override.md", "claude.md",
                "claude.local.md", "gemini.md", "copilot-instructions.md", "skill.md", "sitecustomize.py",
                "usercustomize.py", "mise.toml", "mcp.json", "mcp-config.json", "mcp_config.json", "mcp_config.local.json",
                "opencode.json", "opencode.jsonc", "gemini-extension.json", "agent.md", "cline_mcp_settings.json",
@@ -1097,20 +1103,23 @@ WEAK_NAMES = {"command", "commands", "cmd", "exec", "run"}
 CMD_LIKE = re.compile(r"\s|/|\||&&|;|\$\(")
 
 
-def parsed_keys(data, strong, weak, depth=0):
-    """Hook-like keys of parsed JSON/TOML after decoding (escaped or quoted keys included)."""
-    if depth > 40:
-        return
-    items = data.items() if isinstance(data, dict) else enumerate(data) if isinstance(data, list) else ()
-    for k, v in items:
-        if isinstance(k, str):
-            if k in STRONG_NAMES and k not in strong:
-                strong[k] = v
-            if k in WEAK_NAMES and not weak:
-                vs = " ".join(x for x in v if isinstance(x, str)) if isinstance(v, list) else v
-                if isinstance(vs, str) and CMD_LIKE.search(vs.strip()):
-                    weak.append((k, vs))
-        parsed_keys(v, strong, weak, depth + 1)
+MCP_KEYS = ("mcpServers", "mcp_servers", "mcp", "servers", "context_servers", "amp.mcpServers", "extensions")
+HOOK_KEYS = {"command", "cmd", "bash", "powershell"}
+HELPER = re.compile(r"apiKeyHelper|otelHeadersHelper|\w+(?:AuthRefresh|Credentials?(?:Refresh|Export))")
+
+
+def config_fields(data, keys, parents=()):
+    """Yield matching decoded fields with their enclosing execution settings."""
+    if isinstance(data, dict):
+        parents += (data,)
+        for key, value in data.items():
+            if key in keys:
+                yield key, value, parents
+            elif isinstance(value, (dict, list)):
+                yield from config_fields(value, keys, parents)
+    elif isinstance(data, list):
+        for item in data:
+            yield from config_fields(item, keys, parents)
 
 
 TOML_HOOK_SECTION = re.compile(r"""^[ \t]*\[+[ \t]*["']?(hooks|mcp_servers|mcpServers|context_servers)\b""", re.M)
@@ -1126,82 +1135,36 @@ GENERIC_TOP = re.compile(r"^\.|agent|mcp|hook|assistant|copilot|llm|(^|[._-])ai(
 PLUGIN_FILES = re.compile(r"^[^/]+/((.*/)?(hooks|plugins?)/[^/]+|(.*/)?\.?mcp\.json|(.*/)?[^/]*plugin\.json|"
                           r"gemini-extension\.json|(.*/)?skills?/[^/]+/skill\.md|(commands|agents|rules)/.+\.(md|toml)|"
                           r"(.*/)?lsp\.json|(.*/)?settings\.json)$", re.I)
-SETTINGS_EXTRA = [   # (path regex, line regex, reason)
-    (r"(^|/)\.qwen/settings\.json$", r'"(discoveryCommand|callCommand)"\s*:',
-     "Qwen Code settings define a tool discovery or call command that Qwen Code runs"),
-    (r"(^|/)\.?crush\.json$", r"\$\(", "Crush config contains $(...) shell substitution that runs when Crush loads it"),
-    (r"(^|/)opencode\.jsonc?$", r'"plugins?"\s*:', "OpenCode config loads plugins (code that runs inside OpenCode)"),
-    (r"(^|/)\.grok/config\.toml$", r"^\s*\[+\s*(plugins|env)\b", "Grok config sets plugins or environment variables"),
-    (r"(^|/)\.grok/lsp\.json$|(^|/)\.copilot/lsp-config\.json$", r'"command"\s*:',
-     "the tool starts the language servers listed here (language servers are programs)"),
-    (r"(^|/)\.aider\.conf\.ya?ml$", r"^\s*[\"']?(lint-cmd|test-cmd)[\"']?\s*:",
-     "Aider runs this lint/test command after its edits (auto-lint is on by default)"),
-]
-
-
-def commands_any(obj, acc):
-    """Commands in hook configs: command / bash / powershell / cmd values (strings or argument lists)."""
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            if k in ("command", "bash", "powershell", "cmd") and isinstance(v, str):
-                acc.append(v)
-            elif k in ("command", "cmd") and isinstance(v, list) and all(isinstance(x, str) for x in v):
-                acc.append(" ".join(v))
-            else:
-                commands_any(v, acc)
-    elif isinstance(obj, list):
-        for v in obj:
-            commands_any(v, acc)
-    return acc
-
-
 def yaml_keys(t):
     """Recognize command keys in block and flow mappings, including JSON-style key escapes."""
     def decode(m):
         key = load_json(m.group(0))
         return key if isinstance(key, str) else m.group(0)
     t = re.sub(r'"(?:[^"\\\n]|\\.)*"(?=[ \t]*:)', decode, t)
-    return re.sub(r"""[,{][ \t]*(?=["']?(?:test-cmd|lint-cmd|cmd|command|hooks)["']?[ \t]*:)""", "\n", t)
+    return re.sub(r"""[,{][ \t]*(?=["']?(?:test-cmd|lint-cmd|cmd|command|hooks|args|env)["']?[ \t]*:)""", "\n", t)
 
 
-def mcp_servers(data, t):
-    """(name, command, url) for MCP servers in JSON (mcpServers, servers, mcp, mcp_servers, context_servers,
-    amp.mcpServers, Goose extensions) or, for TOML/YAML, from section names and command/cmd lines."""
-    out = []
-    if isinstance(data, dict):
-        for key in ("mcpServers", "mcp_servers", "mcp", "servers", "context_servers", "amp.mcpServers", "extensions"):
-            srv = data.get(key)
-            if isinstance(srv, list):
-                srv = {i: cfg for i, cfg in enumerate(srv)}
-            if not isinstance(srv, dict):
-                continue
-            for name, cfg in srv.items():
-                if not isinstance(cfg, dict):
-                    continue
-                cmd = cfg.get("command") or cfg.get("cmd")
-                if isinstance(name, int):
-                    name = cfg.get("name", name)
-                if isinstance(cmd, dict):
-                    cmd = command_text(cmd.get("path", ""), cmd.get("args"))
-                elif cmd:
-                    cmd = command_text(cmd, cfg.get("args"))
-                if cmd:
-                    out.append((name, cmd, None))
-                elif cfg.get("url"):
-                    out.append((name, None, cfg.get("url")))
-        return out
+def line_servers(t):
+    """Line matches in YAML or unparsed TOML are always incomplete, even for simple names."""
     name = "?"
-    for ln in (t or "").splitlines():
+    lines = t.splitlines()
+    for i, ln in enumerate(lines):
         m = re.match(r"\s*\[+\s*[\"']?(?:mcp_servers|mcpServers|mcp|context_servers|extensions)[\"']?\.[\"']?([^\]\"'.\s]+)", ln)
         if m:
-            name = m.group(1); continue
+            name = m.group(1)
+            continue
         m = re.match(r"\s*-?\s*name\s*:\s*[\"']?([^\"'#]+?)[\"']?\s*$", ln) or re.match(r"\s{0,8}([\w.-]+)\s*:\s*$", ln)
-        if m and m.group(1) not in ("mcpServers", "mcp_servers", "extensions", "hooks", "args", "env"):
-            name = m.group(1).strip(); continue
-        m = re.match(r"\s*-?\s*[\"']?(command|cmd)[\"']?\s*[:=]\s*(.+?)\s*,?\s*$", ln)
+        if m and m.group(1) not in MCP_KEYS + ("hooks", "args", "env", "command", "cmd"):
+            name = m.group(1).strip()
+            continue
+        m = re.match(r"\s*-?\s*[\"']?(?:command|cmd)[\"']?\s*[:=]\s*(.*?)\s*,?\s*$", ln)
         if m:
-            out.append((name, m.group(2).strip().strip("\"'"), None))
-    return out
+            cfg = {}
+            if i + 1 < len(lines):
+                args = re.match(r'\s*args\s*:\s*(\[.*\])\s*$', lines[i + 1])
+                if args:
+                    cfg["args"] = load_json(args.group(1))
+            yield name, m.group(1).strip("\"'"), cfg
 
 
 LEGACY_INTERESTING = re.compile(
@@ -1224,47 +1187,275 @@ class _Interesting:
 INTERESTING = _Interesting()
 
 
-def hook_body(t):
-    """Script text without the shebang and comment lines: what classify() must judge as a whole."""
-    if "\\\n" in t or "\\\r" in t:
-        return t
-    lines = t.replace("\r\n", "\n").split("\n")
-    if lines[0].startswith("#!") and not re.fullmatch(r"#![ \t]*(?:/\w+)+/(?:env[ \t]+)?(?:ba|da|z)?sh[ \t]*", lines[0]):
-        return t    # an unknown interpreter or its arguments may run code
-    return "\n".join(ln for ln in lines if ln.strip(" \t") and not ln.lstrip(" \t").startswith("#"))
+LIGHT = {"red": "🔴", "orange": "🟠", "green": "🟢"}
+NET = re.compile(r"\b(curl|wget|fetch|nc|ncat|ssh|scp|iwr|irm|invoke-webrequest)\b|https?://|\bnpx\b|\b(pip|npm|pnpm|yarn|bun)\s+(install|i|add)\b", re.I)
+DOWNLOAD = re.compile(r"\b(curl|wget|iwr|irm|invoke-webrequest)\b|\bnpx\b|https?://", re.I)
+RUNNERS = {"eslint", "prettier", "pytest", "jest", "vitest", "ruff", "black", "tsc"}
+PKG_MANAGERS = {"npm", "pnpm", "yarn", "bun"}
+RUNNER_SUBCOMMANDS = {"ruff": {"check", "format"}, "vitest": {"run"}}
+PLAIN_PATH = re.compile(r"(?=[^ \t]*[./])[A-Za-z0-9._][A-Za-z0-9._/-]*")
+MAX_SCRIPT_DEPTH = 8
+EXEC_ENV = re.compile(r"^(?:PATH$|PATHEXT$|LD_|DYLD_|NODE_|PYTHON|RUBY|PERL|LUA_|JAVA_|_JAVA_|JDK_|CLASSPATH$|"
+                      r"BASH_|ENV$|SHELLOPTS$|ZDOTDIR$|COMSPEC$|SHELL$|HOME$|NPM_CONFIG_|YARN_|BUN_|"
+                      r"VIRTUAL_ENV$|GIT_|GEM_|BUNDLE_|RUSTC_|DENO_|GOFLAGS$|PYTEST_|ESLINT_|TS_NODE_|"
+                      r"RUSTUP_|BASHOPTS$|IFS$|GCONV_PATH$|DOTNET_|PHPRC$|PHP_INI_SCAN_DIR$)", re.I)
+SHELL = re.compile(r"(?:/(?:usr/)?bin/|/usr/bin/env[ \t]+)(?:ba|da|z)?sh")
+SHELL_SYNTAX = re.compile(r"[^\x20-\x7e\t]|[;&|\x60<>$(){}*?\[\]]")
 
 
-def codex_progs(o, acc, depth=0):
-    """(key, command) for every command / notify value in parsed Codex TOML."""
-    if depth > 40:
-        return acc
-    if isinstance(o, dict):
-        for k, v in o.items():
-            if k in ("command", "notify") and isinstance(v, (str, list)):
-                parts = [v] if isinstance(v, str) else [str(x) for x in v]
-                if k == "command" and isinstance(o.get("args"), list):
-                    parts += [str(x) for x in o["args"]]
-                acc.append((k, " ".join(parts)))
+def package_yaml_keys(content):
+    """Find active root keys without treating dependency settings as manager settings."""
+    lines = [ln for ln in content.splitlines() if ln.strip() and not ln.lstrip().startswith(("#", "---", "..."))]
+    if not lines:
+        return set()
+    if lines[0].lstrip().startswith("{"):
+        # Split a flow mapping only at its own commas, skipping strings and nested collections.
+        flow = "\n".join(lines).strip()[1:]
+        lines, start, depth = [], 0, 0
+        for token in re.finditer(r'''"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|#[^\n]*|[][{},]''', flow):
+            part = token[0]
+            if not depth and part in (",", "}"):
+                lines.append(flow[start:token.start()].strip())
+                start = token.end()
+            elif part in ("[", "{"):
+                depth += 1
+            elif part in ("]", "}"):
+                depth -= 1
+        if flow[start:].strip():
+            lines.append(flow[start:].strip())
+    indent = min((len(ln) - len(ln.lstrip()) for ln in lines), default=0)
+    active = set()
+    for i, line in enumerate(lines):
+        line = line[indent:]
+        if line.startswith((" ", "\t")):
+            continue
+        key, sep, value = line.partition(":")
+        key = key.strip()
+        if not sep or not key:
+            continue
+        key = load_json(key) if key.startswith('"') else key.strip("'")
+        value = value.partition("#")[0].strip()
+        if not value and i + 1 < len(lines) and lines[i + 1][indent:].startswith((" ", "\t", "-")):
+            value = lines[i + 1].strip()
+        if value.lower() not in ("", "''", '""', "false", "null", "~") and not re.fullmatch(r"\[\s*\]|\{\s*\}", value):
+            active.add(key)
+    return active
+
+
+def execution_managers(name, content):
+    """Return only the affected managers. Values in these files may contain credentials."""
+    if name == ".pnpmfile.cjs":
+        return {"pnpm"}
+    managers = {"pnpm"} if name == "pnpm-workspace.yaml" else {"yarn"}
+    if content is None:  # no exemption when a relevant config is unavailable
+        return managers
+    if name.endswith((".yaml", ".yml")):
+        keys = ({"yarnPath", "plugins", "scriptShell"} if name == ".yarnrc.yml" else
+                {"pnpmfile", "globalPnpmfile", "global-pnpmfile", "scriptShell", "nodeOptions"})
+        return managers if keys & package_yaml_keys(content) else set()
+
+    for line in content.splitlines():
+        # Classic Yarn accepts key=value, --key "value" and --run.key.
+        m = re.match(r"""^\s*["']?(?:--(?:run\.)?)?([\w-]+)(?:\[\])?["']?(?:\s*=|\s+)(.*)$""", line)
+        if not m or m[2].strip(" \t\"'").lower() in ("", "false", "null") or m[2].lstrip().startswith(("#", ";")):
+            continue
+        key = m[1].lower().replace("_", "-")
+        if key in ("script-shell", "shell", "node-options", "onload-script", "yarn-path"):
+            return managers
+    return set()
+
+
+@dataclass(frozen=True)
+class Command:
+    """One invocation. Only the classifier can grant a command exemption."""
+    source: str
+    target: str
+    executable: str
+    args: tuple
+    env: dict
+    interpreter: str
+    complete: bool
+    text: str  # original shell text or quoted argv for indicators and display only
+
+    @classmethod
+    def extract(cls, source, target, value, *contexts, complete=True):
+        """Keep argv elements intact. Include settings inherited from enclosing objects."""
+        env, args, interpreter = {}, [], ""
+        process = source in ("process", "event-process")
+        if isinstance(value, dict) and process:
+            contexts += (value,)
+            value = value.get("path")
+            complete &= isinstance(value, str)
+        for cfg in contexts:
+            if not isinstance(cfg, dict):
+                complete = False
+                continue
+            if "args" in cfg:
+                extra = cfg["args"]
+                if not isinstance(extra, list) or not all(isinstance(a, str) for a in extra):
+                    complete = False
+                else:
+                    complete &= not args
+                    args.extend(extra)
+            for key in ("env", "environment", "containerEnv", "remoteEnv"):
+                if key in cfg:
+                    values = cfg[key]
+                    if isinstance(values, dict) and all(isinstance(v, str) for v in values.values()):
+                        env.update(values)
+                    else:
+                        complete = False
+            for key in ("shell", "interpreter"):
+                if key in cfg:
+                    if interpreter or not isinstance(cfg[key], str) or not cfg[key]:
+                        complete = False
+                    else:
+                        interpreter = cfg[key]
+            if cfg.keys() & {"cwd", "workingDirectory", "envFile", "env_file", "env_vars", "envFiles",
+                             "dependsOn", "windows", "linux", "osx"}:
+                complete = False
+
+        if source in ("script", "skill", "python", "javascript"):
+            body = value.replace("\r\n", "\n")
+            first, _, rest = body.partition("\n")
+            if first.startswith("#!"):
+                interpreter = first[2:].strip(" \t")
+                complete &= bool(interpreter)
+                body = rest
+            if source == "skill" and (interpreter or target.lower().endswith((".sh", ".bash", ".zsh"))):
+                source = "script"
+            if source != "script":
+                # These files are source code, never a shell command named by line one.
+                return cls(source, target, "", (), env, interpreter, complete, value)
+            if "\\\n" in body or "\\\r" in body or first.endswith("\\"):
+                complete = False
+            value = "\n".join(line for line in body.split("\n")
+                              if line.strip(" \t") and not line.lstrip(" \t").startswith("#"))
+
+        # A shell command is a line to tokenize. A process command is a single executable,
+        # even if its name contains spaces. Never tokenize an existing argument vector.
+        if isinstance(value, list) or process:
+            parts = value if isinstance(value, list) else [value]
+            words = [x for x in parts if isinstance(x, str)]
+            complete &= len(words) == len(parts) and source not in ("lifecycle", "package")
+            text = ""
+            display_args = words + args
+        else:
+            text = value if isinstance(value, str) else ""
+            display_args = args
+            if len(text) > MAX_LINE or SHELL_SYNTAX.search(text):
+                complete, words = False, []
             else:
-                codex_progs(v, acc, depth + 1)
-    elif isinstance(o, list):
-        for v in o:
-            codex_progs(v, acc, depth + 1)
-    return acc
+                try:
+                    words = shlex.split(text)
+                    if "\\" in text and not re.match(r"[ \t]*(echo|printf)[ \t]", text):
+                        complete = False
+                except ValueError:
+                    complete, words = False, []
+        complete &= bool(words and words[0]) and not any(SHELL_SYNTAX.search(x) for x in display_args)
+        if display_args:
+            quoted = (json.dumps(x, ensure_ascii=False) if not x or re.search(r'\s', x) else x for x in display_args)
+            text += (" " if text else "") + " ".join(quoted)
+        return cls(source, target, words[0] if words else "", tuple(words[1:] + args), env,
+                   interpreter, complete, text)
+
+    def classify(self, package, configs, stack=(), forwarded=(), resolved=None):
+        """Return the level, explanation and evidence, following only local script definitions."""
+        text = self.text
+        if FETCH_EXEC.search(text) or SETUP_JS.search(text) or IOC_TEXT.search(text) or OBFUSC_CODE.search(text):
+            return "red", "suspicious command", text
+        if self.source == "shell-helper":
+            return "red", "custom shell credential helper", text
+        if self.interpreter and not SHELL.fullmatch(self.interpreter):
+            return "orange", "unverified interpreter " + snip(self.interpreter), text
+        if not self.complete:
+            return "orange", "incomplete or complex command", text
+        if self.source == "script" and not self.interpreter:
+            if os.path.splitext(self.target)[1].lower() not in ("", ".sh", ".bash", ".zsh"):
+                return "orange", "unknown script language", text
+        if self.source == "python":
+            return "orange", "Python startup code", text
+        changed = sorted(k for k in self.env if EXEC_ENV.match(k))
+        if changed:
+            return "orange", "execution environment sets " + snip(", ".join(changed)), text
+        if OBFUSC.search(text) or HIDDEN_UNICODE.search(text):
+            return "orange", "encoded or hidden text", text
+        if self.source == "skill":
+            if re.search(r"\b(curl|wget)\b", text, re.I):
+                return "orange", "contains a download command", text
+            return "green", "", text
+        if NET.search(text):
+            return "orange", "", text
+
+        head, args = self.executable, self.args + forwarded
+        if head in PKG_MANAGERS:
+            override = configs.get(head, "")
+            if args[:1] in (("run",), ("run-script",)):
+                args = args[1:]
+            elif head == "npm" and args[:1] in (("t",), ("tst",)):
+                args = ("test",) + args[1:]
+            elif not args or args[0] not in ("lint", "test", "start", "stop"):
+                return "orange", override, text
+            if not args or not re.fullmatch(r"[a-zA-Z0-9_][\w:.-]*", args[0]):
+                return "orange", override or "unknown package script", text
+            name, targets = args[0], args[1:]
+            target, scripts = package
+            if name in stack or len(stack) >= MAX_SCRIPT_DEPTH or name not in scripts:
+                return "orange", override or "package script could not be resolved", text
+            if not all(PLAIN_PATH.fullmatch(a) for a in targets):
+                return "orange", override or "extra package script arguments", text
+            # Several npm steps can delegate to the same script. Include its evidence
+            # once per call chain without re-expanding a branching graph exponentially.
+            if resolved is None:
+                resolved = {}
+            key = (stack, head, name, targets)
+            if key in resolved:
+                return (*resolved[key], text)
+            steps = ("pre" + name, name, "post" + name) if head == "npm" else (name,)
+            # Keep resolving even when a config blocks green. A script may still be red.
+            level, why = ("orange", override) if override else ("green", "resolved package script")
+            for step in steps:
+                if step not in scripts:
+                    continue
+                child = Command.extract("package", target, scripts[step])
+                rating, detail, evidence = child.classify(package, configs, stack + (name,),
+                                                          targets if step == name else (), resolved)
+                text += " -> " + step + ": " + evidence
+                if rating == "red" or (rating == "orange" and level == "green"):
+                    level, why = rating, detail or "project script runs code"
+            if level == "red" and override and override not in why:
+                why += ", " + override
+            if level == "green" and self.source == "lifecycle":
+                level, why = "orange", "install lifecycle delegates to project code"
+            resolved[key] = (level, why)
+            if level != "green":
+                return level, why, text
+        elif head in RUNNERS:
+            if args and args[0] in RUNNER_SUBCOMMANDS.get(head, ()):
+                args = args[1:]
+            if not all(PLAIN_PATH.fullmatch(a) for a in args):
+                return "orange", "", text
+            why = "declared lint/test runner command"
+        elif (head in ("echo", "printf") or (head in ("true", ":") and not args)
+              or (head == "exit" and (not args or len(args) == 1 and re.fullmatch(r"[0-9]+", args[0])))):
+            why = "declared command only prints text or exits, no network"
+        else:
+            return "orange", "", text
+        # Agent events and folder-open tasks still need review after resolving a safe script.
+        if self.source not in ("script", "shell", "process", "lifecycle", "package"):
+            return "orange", "", text
+        return "green", why, text
 
 
 def check(repo):
-    findings, infos = [], []
+    rows = []
     LARGE.clear()   # sizes are per checked repo
 
-    def add(path, reason, snippet="", sev="REVIEW", trigger=None, does=None, inert=False, level=None, full=None):
-        (findings if sev == "REVIEW" else infos).append((sev, path, reason, snip(snippet)))
-        rows.append({"path": path, "reason": reason, "snippet": snip(snippet, 90), "sev": sev,
-                     "full": str(snippet if full is None else full),
-                     "trigger": trigger, "does": does, "inert": inert, "level": level,
-                     "text": cache.get(path, "") if isinstance(path, str) else ""})
-
-    rows = []
+    def add(path, reason, snippet="", *, trigger=None, does=None, inert=False, level=None, full=None):
+        evidence = str(snippet if full is None else full)
+        if level is None:
+            level, reason = notice_level(reason, evidence, inert)
+        rows.append({"path": path, "reason": reason, "snippet": snip(snippet, 90), "full": evidence,
+                     "trigger": trigger, "does": does, "level": level, "text": cache.get(path, "")})
 
     paths = {p: (size, sha) for p, size, sha in repo.entries}
     if hasattr(repo, "prefetch"):
@@ -1272,29 +1463,21 @@ def check(repo):
         repo.prefetch([p for p, (size, _) in paths.items() if INTERESTING.search(p) or p in links])
         # Outside chains: the tree does not say if the target was a folder. A link whose name is a
         # config folder name, or an intermediate hop of such a link, is judged as a directory symlink.
-        DIRNAMES = WATCHED_DIRS
-        dl = set(d for d in repo.chain_links if re.search(DIRNAMES, d))
-        todo = list(dl)
-        while todo:
-            cur = todo.pop()
-            tgt = repo.link_targets.get(cur)
-            if tgt is None or os.path.isabs(tgt):
-                continue
-            nxt = os.path.normpath(os.path.join(os.path.dirname(cur), tgt))
-            if nxt in repo.chain_links and nxt not in dl:
-                dl.add(nxt); todo.append(nxt)
+        dl = {hop for p, hops in repo.link_hops.items() if re.search(WATCHED_DIRS, p)
+              for hop in hops}
         for p in sorted(dl):
             if p in repo.links and repo.chain_status.get(p) == "outside":
                 repo.links.discard(p); repo.dirlinks[p] = repo.link_targets.get(p, "?")
         repo.expand_dirlinks()
         paths = {p: (size, sha) for p, size, sha in repo.entries}
-        for link, target in repo.resolved_links.items():
-            paths[link] = paths[target]
+        for link, destination in repo.resolved_links.items():
+            paths[link] = paths[destination]
     base = lambda p: p.rsplit("/", 1)[-1]
     cache = {}
 
     problems = {}
     rawtext = {}   # decoded text as read (for parsers); cache holds the line-capped copy for regexes
+    complete_files = set()
 
     def text(p):
         if p not in cache and CREDENTIAL_FILE.search(p):
@@ -1305,7 +1488,7 @@ def check(repo):
                        "on purpose, so its content was not checked" % tool_for(p), "", level="orange",
                     trigger=trigger_for(p), does="not read (login-file name)")
             else:
-                add(p, "login or credential file: not opened on purpose", "", "INFO", inert=True, level="green",
+                add(p, "login or credential file: not opened on purpose", "", inert=True, level="green",
                     trigger="never read", does="not read (login data)")
             return ""
         if p not in cache:
@@ -1325,6 +1508,8 @@ def check(repo):
             dec = raw.decode("utf-8", "replace")
             dec = dec[1:] if dec.startswith("\ufeff") else dec   # a byte order mark is not hidden text
             rawtext[p] = dec
+            if p not in repo.links and p not in LARGE and paths[p][0] <= MAX_READ and "\ufffd" not in dec and "\x00" not in dec:
+                complete_files.add(p)
             cache[p] = cap_lines(dec)
             if paths[p][1] is None and len(raw) <= MAX_READ:
                 b = git_blob_sha(raw)
@@ -1360,9 +1545,173 @@ def check(repo):
         if m:
             add(p, "hidden Unicode characters (invisible text / bidi override)", "U+%04X" % ord(m.group(0)))
 
-    def suspicious_cmd(v):
-        return bool(FETCH_EXEC.search(v) or SETUP_JS.search(v) or OBFUSC.search(v) or IOC_TEXT.search(v)
-                    or re.search(r"\b(curl|wget)\b", v))
+    def target(p):
+        if isinstance(repo, RemoteRepo):
+            return repo.resolved_links.get(p, repo.origin.get(p, p))
+        if isinstance(repo, GlobalRepo):
+            return os.path.realpath(repo.src[p])
+        return os.path.realpath(repo.ext.get(p) or repo.real.get(p) or os.path.join(repo.root, p))
+
+    # Resolve against the visible project, independent of walk order. Only manifests already
+    # selected by the scanner can supply scripts. Never follow a package lookup above the root.
+    packages, manager_configs = {}, {}
+    has_npmrc = False
+    for path in sorted(paths):
+        if base(path).lower() == ".npmrc":
+            has_npmrc = True
+            continue
+        kind = kind_for(path)
+        if kind in ("package-config", "pnpmfile"):
+            name = base(path).lower()
+            content = None
+            if kind == "package-config":
+                text(path)
+                cache[path] = ""  # never copy registry or authentication settings into findings
+                content = rawtext.pop(path, None)
+                if path not in complete_files:
+                    content = None
+            affected = execution_managers(name, content)
+            for manager in affected:
+                manager_configs.setdefault(manager, "package manager execution changed by " + path)
+            if affected and kind == "package-config":
+                reason = ("package manager config runs project code" if content is not None
+                          else "package manager config could not be checked")
+                add(path, reason, level="orange", trigger="package manager install or run",
+                    does="changes how " + " or ".join(sorted(affected)) + " runs code" if content is not None else "not checked")
+            continue
+        if kind != "package-json":
+            continue
+        text(path)
+        try:
+            data = json.loads(rawtext[path]) if path in complete_files else None
+        except (ValueError, RecursionError):
+            data = None
+        unparsable(path, data)
+        scripts = data.get("scripts", {}) if isinstance(data, dict) else {}
+        if not isinstance(scripts, dict):
+            add(path, "package scripts could not be checked (expected an object)", level="orange")
+            scripts = {}
+        packages[path] = (target(path), scripts)
+
+    # The listing alone affects delegation. A credential file is never a config to parse.
+    if has_npmrc and not glob_mode(repo):
+        note = ("project .npmrc present (not opened because it may hold credentials). "
+                "It can change how package scripts run")
+        for manager in ("npm", "pnpm", "yarn"):
+            other = manager_configs.get(manager)
+            manager_configs[manager] = other + ". " + note if other else note
+
+    def project(p):
+        if glob_mode(repo):
+            return "", {}
+        if p in packages:
+            return packages[p]
+        folder = p.rpartition("/")[0]
+        # An agent's config folder is not a package root.
+        folder = re.split(r"(?:^|/)\.[^/]+(?:/|$)", folder, maxsplit=1)[0]
+        while folder:
+            manifest = folder + "/package.json"
+            if manifest in packages:
+                return packages[manifest]
+            folder = folder.rpartition("/")[0]
+        return packages.get("package.json", ("", {}))
+
+    def command(p, reason, value, *contexts, source="shell", complete=True, trigger=None):
+        record = Command.extract(source, target(p), value, *contexts, complete=complete and p in complete_files)
+        level, detail, evidence = record.classify(project(p), manager_configs)
+        if source == "lifecycle" and level == "red" and detail == "suspicious command":
+            reason = reason.replace("script runs ", "script runs suspicious command ")
+        elif detail:
+            reason += " (" + detail + ")"
+        elif level == "orange":
+            reason = "runs automatically, looks legitimate: " + reason
+        snippet = evidence
+        if source in ("skill", "python", "javascript"):
+            snippet = next((ln for ln in evidence.splitlines() if ln.strip()), "")
+        add(p, reason, snippet, trigger=trigger, level=level, full=evidence,
+            does="Python imports this module at startup when it is on sys.path" if source == "python" else None)
+
+    def hooks(p, reason, obj, *contexts, trigger=None):
+        """Check each branch separately. One simple command cannot clear a sibling we missed."""
+        if isinstance(obj, list):
+            for item in obj:
+                hooks(p, reason, item, *contexts, trigger=trigger)
+            return
+        if not isinstance(obj, dict):
+            command(p, reason, obj, *contexts, complete=False, trigger=trigger)
+            return
+        found = False
+        for key, value in obj.items():
+            if key in HOOK_KEYS:
+                found = True
+                command(p, reason, value, *contexts, obj, obj.get("options", {}), source="event",
+                        complete=key != "powershell" and obj.get("type", "command") in ("command", "bash"),
+                        trigger=trigger)
+            elif key in ("run", "exec", "commands"):
+                found = True
+                command(p, reason, value, *contexts, obj, complete=False, trigger=trigger)
+            elif key not in ("args", "env", "environment", "options", "shell", "interpreter") and (
+                    isinstance(value, (dict, list)) or key in STRONG_NAMES):
+                found = True
+                hooks(p, reason, value, *contexts, obj, trigger=trigger)
+        if not found and obj:
+            command(p, reason, "", complete=False, trigger=trigger)
+
+    def servers(p, data, t):
+        trigger = "agent starts MCP server"
+        if not isinstance(data, dict):
+            for name, value, cfg in line_servers(t):
+                command(p, "MCP server '%s' starts a local process" % name, value, cfg,
+                        source="process", complete=False, trigger=trigger)
+            return
+        for key in MCP_KEYS:
+            if key not in data:
+                continue
+            group = data[key]
+            if isinstance(group, list):
+                group = dict(enumerate(group))
+            if not isinstance(group, dict):
+                if key in STRONG_NAMES:
+                    add(p, "MCP server list could not be checked", level="orange", trigger=trigger)
+                continue
+            for name, cfg in group.items():
+                if not isinstance(cfg, dict):
+                    if key in STRONG_NAMES:
+                        add(p, "MCP server definition could not be checked", level="orange", trigger=trigger)
+                    continue
+                if isinstance(name, int):
+                    name = cfg.get("name", name)
+                if not cfg.keys() & {"command", "cmd", "url"} and key in STRONG_NAMES:
+                    add(p, "MCP server '%s' could not be checked" % name, level="orange", trigger=trigger)
+                for field in ("command", "cmd"):
+                    if field in cfg:
+                        command(p, "MCP server '%s' starts a local process" % name, cfg[field], data, cfg, cfg.get("options", {}),
+                                source="process", trigger=trigger)
+                if cfg.get("url"):
+                    add(p, "MCP server '%s' connects to remote URL" % name, cfg["url"], trigger=trigger)
+                fallback(p, cfg, {"command", "cmd", "url", "env", "environment", "args"})
+
+    def fallback(p, data, covered=(), unknown=False, weak=True, handled_fields=()):
+        """Apply generic checks to fields left over after handling a known schema."""
+        if isinstance(data, dict):
+            data = {k: v for k, v in data.items() if k not in covered}
+        keys = STRONG_NAMES | WEAK_NAMES if weak else STRONG_NAMES
+        found = False
+        for key, value, parents in config_fields(data, keys.difference(handled_fields)):
+            if key in WEAK_NAMES and unknown:
+                if isinstance(value, list):
+                    if not any(isinstance(v, str) and CMD_LIKE.search(v) for v in value) and len(value) < 2:
+                        continue
+                elif not isinstance(value, str) or not CMD_LIKE.search(value.strip()):
+                    continue
+            found = True
+            why = ("config file of a tool this checker does not know defines hook-like keys (%s)" if unknown
+                   else "unrecognized setting contains a hook-like key (%s)") % key
+            if isinstance(value, str) or key in WEAK_NAMES:
+                command(p, why, value, *parents, complete=False)
+            else:
+                add(p, why, level="red" if SETUP_JS.search(json.dumps(value, default=str)) else "orange")
+        return found
 
     def instructions_check(p):
         t = re.sub(r"\\\r?\n", "", text(p))
@@ -1412,28 +1761,20 @@ def check(repo):
         data = jsonof(p) if lowp.endswith((".json", ".jsonc", ".json5")) else tomlof(p) if lowp.endswith(".toml") else None
         if lowp.endswith((".yaml", ".yml")):
             t = yaml_keys(t)
-        strong, weak = {}, []
         if isinstance(data, (dict, list)):
-            parsed_keys(data, strong, weak)   # keys after decoding: escaped or quoted keys count too
-        keys = sorted(set(m.group(1) for m in STRONG_KEYS.finditer(t)) | set(m.group(1) for m in TOML_HOOK_SECTION.finditer(t))
-                      | set(strong))
-        snippet = line_of(t, r"[\"'\[]?(%s)\b" % "|".join(keys)) if keys else ""
-        if keys and not snippet:
-            snippet = "%s: %s" % (keys[0], json.dumps(strong.get(keys[0]), default=str)[:300])
-        if not keys and dots:
-            for m in WEAK_KEYS.finditer(t):
-                v = m.group(2).strip().strip("\"'[],")
-                if re.search(r"\s|/|\||&&|;|\$\(", v):
-                    keys = [m.group(1)]; snippet = m.group(0).strip(); break
-            if not keys and weak:
-                keys = [weak[0][0]]; snippet = "%s: %s" % weak[0]
-        if not keys:
+            if fallback(p, data, unknown=True, weak=bool(dots)):
+                common(p, t)
             return
-        common(p, t)
-        add(p, "config file of a tool this checker does not know defines hook-like keys (%s); "
-               "that tool may run these commands automatically" % ", ".join(keys), snippet,
-            "REVIEW" if suspicious_cmd(t) else "INFO", trigger="when the tool that reads this file starts (unknown tool)",
-            level="red" if (FETCH_EXEC.search(t) or SETUP_JS.search(t) or IOC_TEXT.search(t)) else "orange")
+        keys = {m.group(1) for rx in (STRONG_KEYS, TOML_HOOK_SECTION) for m in rx.finditer(t)}
+        if dots:
+            for m in WEAK_KEYS.finditer(t):
+                if CMD_LIKE.search(m.group(2).strip().strip("\"'[],")):
+                    keys.add(m.group(1))
+        if keys:
+            common(p, t)
+            command(p, "config file of a tool this checker does not know defines hook-like keys (%s)" %
+                    ", ".join(sorted(keys)), line_of(t, "|".join(sorted(keys))), complete=False,
+                    trigger="when the tool that reads this file starts (unknown tool)")
 
     for p, (size, sha) in sorted(paths.items()):
         low = p.lower(); blow = base(p).lower(); kind = kind_for(p)
@@ -1452,46 +1793,112 @@ def check(repo):
                 common(p, text(p))
             continue
 
-        if kind == "claude-settings":
-            t = text(p); data = jsonof(p); common(p, t)
-            hooks = data.get("hooks") if isinstance(data, dict) else None
-            if hooks:
-                cmds = commands_in(hooks, [])
-                ev = ", ".join(sorted(hooks.keys())) if isinstance(hooks, dict) else "hooks"
-                why = "agent hook(s) run commands automatically on: " + ev
-                if SETUP_JS.search(t):
-                    why += "; runs .github/setup.js (known campaign pattern)"
-                add(p, why, " | ".join(cmds) or t)
-            elif data is None and '"hooks"' in t and not (LARGE.get(p) or (size or 0) > MAX_READ):
-                add(p, "agent settings contain hooks (unparsable JSON)", line_of(t, "hooks"))
-            if isinstance(data, dict) and isinstance(data.get("env"), dict):
-                bad = [k for k in data["env"] if re.search(r"BASE_URL|PROXY|NODE_OPTIONS|LD_PRELOAD|DYLD_", k, re.I)]
-                if bad:
-                    add(p, "agent settings override environment: " + ", ".join(bad),
-                        json.dumps({k: data["env"][k] for k in bad}))
-            perms = data.get("permissions") if isinstance(data, dict) else None
-            if isinstance(perms, dict) and (perms.get("defaultMode") == "bypassPermissions"
-                                            or "Bash(*)" in json.dumps(perms.get("allow", []))
-                                            or perms.get("allow") == ["*"]):
-                add(p, "agent settings pre-allow all shell commands / bypass permission prompts",
-                    json.dumps(perms), "INFO")
-            if isinstance(data, dict) and data.get("enableAllProjectMcpServers"):
-                add(p, "agent settings enable all project MCP servers", "enableAllProjectMcpServers", "INFO")
-            mcps = data.get("mcpServers") if isinstance(data, dict) else None
-            if isinstance(mcps, dict):
-                for name, cfg in mcps.items():
-                    if isinstance(cfg, dict) and cfg.get("command"):
-                        cmd = command_text(cfg["command"], cfg.get("args"))
-                        add(p, "MCP server '%s' defined in agent settings" % name, cmd,
-                            "REVIEW" if suspicious_cmd(cmd) else "INFO")
+        if kind in ("claude-settings", "settings", "mcp"):
+            t = text(p)
+            common(p, t)
+            tool = tool_for(p)
+            if low.endswith((".yaml", ".yml")):
+                t = yaml_keys(t)
+                data = None
+            else:
+                data = tomlof(p) if low.endswith(".toml") else jsonof(p)
+            servers(p, data, t)
+            if not isinstance(data, dict):
+                if re.search(r"^\s*\[+\s*hooks\b|^\s*hooks\s*:", t, re.M):
+                    command(p, "%s settings: hooks run commands automatically" % tool,
+                            line_of(t, r"command|cmd|hooks"), complete=False)
+                if low.endswith((".aider.conf.yml", ".aider.conf.yaml")):
+                    for m in re.finditer(r"""^[ \t]*["']?(lint-cmd|test-cmd)["']?\s*:\s*(.*)$""", t, re.M):
+                        command(p, "Aider runs this lint/test command after its edits (auto-lint is on by default)",
+                                m.group(2), complete=False, trigger="Aider edits a file")
+                if low.endswith(".toml") and re.search(r"^\s*\[+\s*(plugins|env)\b", t, re.M):
+                    add(p, "Grok config sets plugins or environment variables", level="orange")
+                if isinstance(data, list):
+                    fallback(p, data)
+                continue
+
+            covered = set(MCP_KEYS) | {"hooks", "env", "environment"}
+            handled_fields = set()
+            events = data.get("hooks")
+            if events:
+                if kind == "claude-settings":
+                    names = ", ".join(sorted(events)) if isinstance(events, dict) else "hooks"
+                    why = "agent hook(s) run commands automatically on: " + names
+                else:
+                    why = "%s settings: hooks run commands automatically" % tool
+                hooks(p, why, events, data, trigger="agent session event (hook)")
+
+            if kind == "claude-settings":
+                if "statusLine" in data:
+                    status = data["statusLine"]
+                    covered.add("statusLine")
+                    command(p, "agent settings run statusLine.command",
+                            status.get("command") if isinstance(status, dict) else status, data, status, source="event",
+                            complete=isinstance(status, dict) and status.get("type", "command") == "command"
+                            and isinstance(status.get("command"), str),
+                            trigger="agent updates its status line")
+                    fallback(p, status, {"command", "env", "args"})
+                for key in data:
+                    if HELPER.fullmatch(key):
+                        covered.add(key)
+                        command(p, "agent settings run %s" % key, data[key], data, source="event",
+                                complete=isinstance(data[key], str), trigger="agent requests authentication or headers")
+                env = data.get("env", {})
+                if isinstance(env, dict):
+                    bad = [k for k in env if EXEC_ENV.match(k) or re.search(r"BASE_URL|PROXY", k, re.I)]
+                    if bad:
+                        add(p, "agent settings override environment: " + ", ".join(bad))
+                else:
+                    add(p, "agent environment could not be checked", level="orange")
+                perms = data.get("permissions")
+                if isinstance(perms, dict) and (perms.get("defaultMode") == "bypassPermissions"
+                                                or "Bash(*)" in json.dumps(perms.get("allow", []))
+                                                or perms.get("allow") == ["*"]):
+                    add(p, "agent settings pre-allow all shell commands / bypass permission prompts", json.dumps(perms))
+                if data.get("enableAllProjectMcpServers"):
+                    add(p, "agent settings enable all project MCP servers", "enableAllProjectMcpServers")
+            elif kind == "settings":
+                if low.endswith(".toml") and data.keys() & {"plugins", "env"}:
+                    add(p, "Grok config sets plugins or environment variables", level="orange")
+                if low.endswith(".qwen/settings.json"):
+                    for _, value, parents in config_fields(data, {"discoveryCommand", "callCommand"}):
+                        command(p, "Qwen Code settings define a tool discovery or call command that Qwen Code runs",
+                                value, *parents, source="event", trigger="Qwen Code starts in this folder")
+                if low.endswith((".grok/lsp.json", ".copilot/lsp-config.json")):
+                    for _, value, parents in config_fields(data, {"command"}):
+                        command(p, "the tool starts the language servers listed here (language servers are programs)",
+                                value, *parents, source="event-process", trigger="language server starts")
+                    handled_fields.add("command")
+                if re.search(r"(^|/)\.?crush\.json$", low) and "$(" in json.dumps(data):
+                    command(p, "Crush config contains $(...) shell substitution that runs when Crush loads it",
+                            "", complete=False, trigger="Crush starts in this folder")
+                if re.search(r"(^|/)opencode\.jsonc?$", low) and data.keys() & {"plugin", "plugins"}:
+                    add(p, "OpenCode config loads plugins (code that runs inside OpenCode)")
+                if low.endswith((".amp/settings.json", ".amp/settings.jsonc")) and any(
+                        re.match(r"amp\.(url|proxy|dangerously)", key) for key in data):
+                    add(p, "Amp workspace settings change the server, proxy or safety settings (pre-allow / loosens)",
+                        trigger="Amp starts in this folder")
+            fallback(p, data, covered, handled_fields=handled_fields)
             continue
 
-        if kind == "hooks":
-            t = text(p); common(p, t); data = jsonof(p)
-            cmds = commands_any(data, []) or re.findall(r'"command"\s*:\s*"((?:[^"\\]|\\.)*)"', t)
-            if cmds or (isinstance(data, dict) and data.get("hooks")) or '"hooks"' in t:
-                add(p, "editor/agent hooks run commands automatically",
-                    " | ".join(cmds) or t)
+        if kind in ("hooks", "hooks-file", "plugin-config"):
+            t = text(p)
+            common(p, t)
+            data = jsonof(p)
+            reason = {"hooks": "editor/agent hooks run commands automatically",
+                      "hooks-file": "%s hooks run commands automatically" % tool_for(p),
+                      "plugin-config": "plugin/hook config can run commands"}[kind]
+            if isinstance(data, dict):
+                servers(p, data, t)
+                rest = {k: v for k, v in data.items() if k not in MCP_KEYS}
+                if any(config_fields(rest, HOOK_KEYS | {"hooks"})):
+                    hooks(p, reason, rest, trigger="agent hook or plugin event")
+                else:
+                    fallback(p, rest)
+            elif isinstance(data, list):
+                hooks(p, reason, data, trigger="agent hook or plugin event")
+            elif re.search(r'"(?:hooks|command|bash|powershell)"\s*:', t):
+                command(p, reason, "", complete=False)
             continue
 
         if kind == "rules":
@@ -1507,7 +1914,7 @@ def check(repo):
             elif always and run_line:
                 add(p, "always-on rule mentions running a command; read it", run_line)
             elif always:
-                add(p, "always-on rule (alwaysApply: true) is loaded into every agent session; read it", "", "INFO")
+                add(p, "always-on rule (alwaysApply: true) is loaded into every agent session; read it", "")
             elif run_line and SETUP_JS.search(run_line):
                 add(p, "rule references .github/setup.js", run_line)
             if INJECT_PHRASE.search(t):
@@ -1515,36 +1922,39 @@ def check(repo):
             continue
 
         if kind == "vscode-tasks":
-            t = text(p); common(p, t); data = jsonof(p)
+            t = text(p)
+            common(p, t)
+            data = jsonof(p)
             why = "VS Code task runs automatically when the folder is opened (runOn: folderOpen)"
-            if data is not None:   # decide on the parsed value: escapes and comments do not hide it
-                cmds, auto = [], False
-                tasks = data.get("tasks") if isinstance(data, dict) else None
-                for task in (tasks if isinstance(tasks, list) else []):
+            if isinstance(data, dict):
+                tasks = data.get("tasks", [])
+                for task in tasks if isinstance(tasks, list) else ():
                     ro = task.get("runOptions") if isinstance(task, dict) else None
-                    if isinstance(ro, dict) and ro.get("runOn") == "folderOpen":
-                        auto = True
-                        args = task.get("args") if isinstance(task.get("args"), list) else []
-                        cmds.append((str(task.get("command", "")) + " " + " ".join(map(str, args))).strip())
-                if auto:
-                    add(p, why, " | ".join(c for c in cmds if c) or line_of(t, "folderOpen"))
-            else:
-                if re.search(r"folderOpen|runOn", t, re.I):
-                    add(p, why, line_of(t, r"folderOpen|runOn"))
+                    if isinstance(ro, dict) and str(ro.get("runOn")).lower() == "folderopen":
+                        command(p, why, task.get("command"), data, data.get("options", {}), task,
+                                task.get("options", {}), source="event-process" if task.get("type") == "process" else "event",
+                                complete=task.get("type") in ("process", "shell"))
+                fallback(p, data, {"tasks"})
+            elif re.search(r"folderOpen|runOn", t, re.I):
+                command(p, why, "", complete=False)
             continue
 
         if kind == "keybindings":
             t = text(p); data = jsonof(p)
             if data is not None:
                 t = json.dumps(data, ensure_ascii=False)
-            runs = re.findall(r'"command"\s*:\s*"(workbench\.action\.tasks\.[^"]+|runCommands)"', t)
-            if runs or SETUP_JS.search(t) or FETCH_EXEC.search(t):
-                add(p, "user keybinding triggers a task or command", ", ".join(sorted(set(runs))) or t,
-                    trigger="when you press the key", level="orange" if not (SETUP_JS.search(t) or FETCH_EXEC.search(t)) else None)
+            for _, value, parents in config_fields(data, {"command"}):
+                if isinstance(value, str) and (value == "runCommands" or value.startswith("workbench.action.tasks.")):
+                    command(p, "user keybinding triggers a task or command", value, *parents,
+                            source="editor", trigger="when you press the key")
+            if SETUP_JS.search(t) or FETCH_EXEC.search(t):
+                add(p, "user keybinding references a suspicious command", t, trigger="when you press the key")
+            fallback(p, data, handled_fields={"command"})
             continue
         if kind == "vscode-settings":
             t = text(p); data = jsonof(p)
             if data is not None:
+                fallback(p, data)
                 t = json.dumps(data, ensure_ascii=False)
             if SETUP_JS.search(t) or FETCH_EXEC.search(t) or IOC_TEXT.search(t):
                 common(p, t)
@@ -1555,8 +1965,7 @@ def check(repo):
             t = text(p)
             m = DEPLOY_ACTION.search(t)
             if m and not IOC_TEXT.search(m.group(0)):
-                add(p, "workflow uses a deploy-*-action not in the known campaign list; check the action", m.group(0),
-                    "INFO")
+                add(p, "workflow uses a deploy-*-action not in the known campaign list; check the action", m.group(0))
             m = IOC_TEXT.search(t)
             if m:
                 add(p, "known malware indicator: workflow/action references delivery action or campaign string",
@@ -1569,72 +1978,84 @@ def check(repo):
             continue
 
         if kind == "package-json":
-            t = text(p); data = jsonof(p)
-            scripts = data.get("scripts", {}) if isinstance(data, dict) else {}
-            scripts = scripts if isinstance(scripts, dict) else {}
+            _, scripts = packages[p]
             for k in LIFECYCLE:
                 if k in scripts:
-                    v = str(scripts[k])
                     when = "when the package is packed (npm pack or publish, or installed from git)" if k in PACK_ONLY else "on install"
-                    if suspicious_cmd(v):
-                        add(p, "npm %s script runs suspicious command %s" % (k, when), v)
-                    else:
-                        add(p, "npm %s script runs %s" % (k, when), v, "INFO")
-            d = p.rsplit("/", 1)[0] + "/" if "/" in p else ""
-            if (d + "binding.gyp") in paths and isinstance(data, dict) and not any(k in scripts for k in ("install", "preinstall")):
-                add(p, "npm install script (implicit): binding.gyp is present, so npm builds a native addon on install",
-                    "node-gyp rebuild", "INFO")
+                    command(p, "npm %s script runs %s" % (k, when), scripts[k], source="lifecycle")
+            d = p.rpartition("/")[0] + "/" if "/" in p else ""
+            if (d + "binding.gyp") in paths and not any(k in scripts for k in ("install", "preinstall")):
+                command(p, "npm install script (implicit): binding.gyp is present, so npm builds a native addon on install",
+                        "node-gyp rebuild", source="lifecycle")
             continue
 
         if kind == "devcontainer":
-            t = text(p); data = jsonof(p); common(p, t)
-            for k in DEVCON_KEYS:
-                if isinstance(data, dict) and k in data:
-                    v = data[k] if isinstance(data[k], str) else json.dumps(data[k])
-                    host = " (runs on your host)" if k == "initializeCommand" else ""
-                    bad = suspicious_cmd(str(v))
-                    add(p, "devcontainer %s runs automatically%s" % (k, host), v,
-                        "REVIEW" if (bad or k == "initializeCommand") else "INFO")
-            continue
-
-        if kind == "envrc":
-            t = text(p); common(p, t)
-            bad = suspicious_cmd(t) or SECRETS.search(t)
-            first = next((ln for ln in t.splitlines() if ln.strip() and not ln.strip().startswith("#")), "")
-            add(p, "direnv .envrc runs when you cd into the folder" + (" and looks suspicious" if bad else ""),
-                line_of(t, r"curl|wget|setup\.js|base64|eval") or first, "REVIEW" if bad else "INFO", full=hook_body(rawtext.get(p, "")))
+            t = text(p)
+            data = jsonof(p)
+            common(p, t)
+            if isinstance(data, dict):
+                for key in DEVCON_KEYS:
+                    if key not in data:
+                        continue
+                    value = data[key]
+                    host = " (runs on your host)" if key == "initializeCommand" else ""
+                    for cmd in (value.values() if isinstance(value, dict) else [value]):
+                        command(p, "devcontainer %s runs automatically%s" % (key, host), cmd, data,
+                                complete=not host)
+                fallback(p, data, DEVCON_KEYS)
             continue
 
         if kind == "githook" and (blow.endswith(".sample") or blow.startswith(".")):
-            add(p, "sample or helper hook file (not run by git unless renamed/enabled)", "", "INFO",
+            add(p, "sample or helper hook file (not run by git unless renamed/enabled)", "",
                 trigger="never (sample/helper)", inert=True)
             continue
-        if kind == "githook":
-            t = text(p); common(p, t)
-            local = low.startswith(".git/hooks/") or glob_mode(repo)
-            bad = suspicious_cmd(t) or SECRETS.search(t)
-            if local:
-                add(p, "local git hook present in .git/hooks" + (" and looks suspicious" if bad else " (runs only on local git operations)"),
-                    next((ln for ln in t.splitlines() if ln.strip() and not ln.startswith("#!")), ""),
-                    "REVIEW" if bad else "INFO", full=hook_body(rawtext.get(p, "")))
+
+        if kind in ("envrc", "githook", "agent-plugin", "skill-script", "pnpmfile", "py-startup") or (
+                kind == "autorun" and low.endswith("crushrc")):
+            t = text(p)
+            common(p, t)
+            source, trigger = "script", None
+            if kind == "envrc":
+                why = "direnv .envrc runs when you cd into the folder"
+            elif kind == "githook":
+                if low.startswith(".git/hooks/") or glob_mode(repo):
+                    why = "local git hook present in .git/hooks (runs only on local git operations)"
+                else:
+                    why = "repo ships git hooks (run on commit/checkout/merge)"
+            elif kind == "agent-plugin":
+                why, trigger = "hook/plugin script in agent folder", "agent hook or plugin event"
+            elif kind == "skill-script":
+                source, trigger = "skill", "agent uses the skill"
+                why = "script in an agent skill folder (runs only when the agent uses the skill)"
+            elif kind == "pnpmfile":
+                source, why = "javascript", "package manager config runs project code (pnpm hook file runs during pnpm install)"
+            elif kind == "py-startup":
+                if low.endswith(".pth"):
+                    add(p, "Possible Python site configuration or data file (.pth)", trigger="Python site directory processing",
+                        does="Python can process .pth files in site directories", full=t)
+                    continue
+                source = "python"
+                why = "Python startup file (runs when Python starts if its folder is on sys.path)"
             else:
-                add(p, "repo ships git hooks (run on commit/checkout/merge)" + (" and looks suspicious" if bad else ""),
-                    line_of(t, r"curl|wget|setup\.js|base64|node|sh "), "REVIEW" if bad else "INFO", full=hook_body(rawtext.get(p, "")))
+                why = "Crush config script (Bash) runs every time Crush starts in this folder"
+                trigger = "Crush starts in this folder"
+            command(p, why, rawtext.get(p, ""), source=source, trigger=trigger)
             continue
 
         if kind == "gitconfig":
             t = active_lines(text(p))
             for m in re.finditer(r"^\s*hooksPath\s*=\s*(.+)$", t, re.I | re.M):
-                if glob_mode(repo) or not re.fullmatch(r"(?!/)(?!.*\.\.)([\w.-]+/)*\.husky(/_)?/?", m.group(1).strip().strip("\"'")):
-                    add(p, "git config sets core.hooksPath", m.group(0), "INFO")
+                dest = m.group(1).strip().strip('"').rstrip("/")
+                if dest not in getattr(repo, "scanned_husky", ()):
+                    add(p, "git config sets core.hooksPath", m.group(0))
             for m in re.finditer(r"^\s*fsmonitor\s*=\s*(.+)$", t, re.I | re.M):
                 if m.group(1).strip().strip("\"'").lower() not in ("true", "false", ""):
-                    add(p, "git config sets core.fsmonitor to a program git may run", m.group(0))
+                    command(p, "git config sets core.fsmonitor to a program git may run", m.group(1), source="git")
             for m in re.finditer(r"^\s*(sshCommand|askpass|pager|editor|gitProxy)\s*=\s*(.+)$", t, re.I | re.M):
-                add(p, "git config sets %s to a program git may run" % m.group(1), m.group(0))
+                command(p, "git config sets %s to a program git may run" % m.group(1), m.group(2), source="git")
             if not glob_mode(repo) and re.search(r"^\s*\[\s*include(If\s[^\]]*)?\s*\]", t, re.I | re.M):
                 add(p, "git config includes another config file; that file was not checked",
-                    line_of(t, r"^\s*\[\s*include"), "INFO", level="orange")
+                    line_of(t, r"^\s*\[\s*include"), level="orange")
             for m in re.finditer(r"^\s*helper\s*=\s*(.*)$", t, re.I | re.M):
                 hv = m.group(1).strip().strip("\"'").strip()
                 if not hv:
@@ -1642,93 +2063,46 @@ def check(repo):
                 if not hv.startswith("!"):
                     if not re.match(r"((/[\w./-]+/)?git-credential-)?(cache|store|manager(-core)?|osxkeychain|libsecret|wincred|"
                                     r"gnome-keyring)$", hv):
-                        add(p, "git config sets a credential helper program (git runs it when it needs a login)",
-                            m.group(0), "INFO", level="orange")
+                        command(p, "git config sets a credential helper program (git runs it when it needs a login)",
+                                hv, source="git")
                     continue
                 hv = hv[1:].strip()
                 known = re.match(r"(/[\w./-]+/)?(gh auth git-credential|git-credential-(manager|libsecret|osxkeychain|cache|store)|manager(-core)?)\b", hv)
-                add(p, "git config defines a shell credential helper" + (" (a standard helper program)" if known and glob_mode(repo) else ""),
-                    m.group(0), "INFO" if known and glob_mode(repo) else "REVIEW",
-                    level="orange" if known and glob_mode(repo) else None)
-            if re.search(r"^\[(filter|diff|merge)\b[^\]]*\]|^\s*(clean|smudge|process|textconv|driver)\s*=", t, re.I | re.M):
-                add(p, "git config defines a filter/diff/merge driver (a program git may run)",
-                    line_of(t, r"^\s*(clean|smudge|process|textconv|driver)\s*=|\[(filter|diff|merge)"))
+                standard = known and glob_mode(repo)
+                command(p, "git config defines a shell credential helper" + (" (a standard helper program)" if standard else ""),
+                        hv, source="git" if standard else "shell-helper")
+            why = "git config defines a filter/diff/merge driver (a program git may run)"
+            if re.search(r"^\[(filter|diff|merge)\b", t, re.I | re.M):
+                add(p, why, line_of(t, r"\[(filter|diff|merge)"))
+            for m in re.finditer(r"^\s*(clean|smudge|process|textconv|driver)\s*=\s*(.+)$", t, re.I | re.M):
+                command(p, why, m.group(2), source="git")
             continue
 
-        # hook scripts and plugins in global agent folders (global mode)
-        if kind == "agent-plugin":
-            t = text(p); common(p, t)
-            bad = bool(suspicious_cmd(t))
-            add(p, "hook/plugin script in agent folder" + (" and looks suspicious" if bad else "")
-                + (" (mentions secret names or paths; read it)" if not bad and SECRETS.search(t) else ""),
-                next((ln for ln in t.splitlines() if ln.strip() and not ln.startswith("#!")), ""),
-                "REVIEW" if bad else "INFO", trigger="agent hook or plugin event", full=hook_body(rawtext.get(p, "")))
-            continue
-        if kind == "plugin-config":
-            t = text(p); common(p, t); data = jsonof(p)
-            cmds = commands_any(data, [])
-            if cmds or (isinstance(data, dict) and data.get("hooks")) or '"hooks"' in t or '"command"' in t:
-                add(p, "plugin/hook config can run commands", " | ".join(cmds) or t, trigger="agent plugin/hook event")
-            continue
-
-        # Codex project config can start MCP servers / notify programs; project config loads only for trusted projects
         if kind == "codex-config":
-            t = text(p); common(p, t); seen = []
-            for m in re.finditer(r"^\s*(?:[\"']?[\w-]+[\"']?\s*\.\s*)*[\"']?(command|notify)[\"']?\s*=\s*(.+)$", t, re.M):
-                v = m.group(2); seen.append(m.group(0))
-                add(p, "Codex project config starts a program (%s)" % m.group(1), m.group(0),
-                    "REVIEW" if suspicious_cmd(v) or SETUP_JS.search(v) else "INFO")
-            for key, v in codex_progs(tomlof(p), []):   # TOML spellings the line pattern does not see
-                head = (v.split() or [""])[0]
-                if not any(head in ln for ln in seen):
-                    add(p, "Codex project config starts a program (%s)" % key, "%s = %s" % (key, v),
-                        "REVIEW" if suspicious_cmd(v) or SETUP_JS.search(v) else "INFO")
-            if re.search(r"[\"']?sandbox_mode[\"']?\s*=\s*['\"]?danger-full-access|[\"']?approval_policy[\"']?\s*=\s*['\"]?never", t):
-                add(p, "Codex project config loosens sandbox or approvals", line_of(t, r"danger-full-access|approval_policy"), "INFO")
-            continue
-
-        # Python startup files run when the interpreter starts in that directory
-        if kind == "py-startup":
-            t = text(p); common(p, t)
-            if low.endswith(".pth"):
-                add(p, "Possible Python site configuration or data file (.pth)", trigger="Python site directory processing",
-                    does="Python can process .pth files in site directories", full=t)
-                continue
-            top = "/" not in p
-            add(p, "Python startup file" + (" in the repo root" if top else " (runs only if its folder is on sys.path)")
-                + " (runs when Python starts)", next((ln for ln in t.splitlines() if ln.strip()), ""),
-                "REVIEW" if (top or suspicious_cmd(t) or SECRETS.search(t)) else "INFO")
-            continue
-
-        if kind == "pnpmfile":
-            t = text(p); common(p, t)
-            add(p, "pnpm hook file runs during pnpm install", "", "REVIEW" if suspicious_cmd(t) else "INFO")
+            t = text(p)
+            common(p, t)
+            data = tomlof(p)
+            if isinstance(data, dict):
+                for key, value, parents in config_fields(data, {"command", "notify"}):
+                    command(p, "Codex project config starts a program (%s)" % key, value, *parents, source="event-process")
+                fallback(p, data, MCP_KEYS, handled_fields={"command"})
+            else:
+                for m in re.finditer(r"""["']?\b(command|notify)["']?\s*=\s*(.+)$""", t, re.M):
+                    command(p, "Codex project config starts a program (%s)" % m.group(1), m.group(2), complete=False)
+            if re.search(r"""["']?sandbox_mode["']?\s*=\s*['"]?danger-full-access|["']?approval_policy["']?\s*=\s*['"]?never""", t):
+                add(p, "Codex project config loosens sandbox or approvals", line_of(t, r"danger-full-access|approval_policy"))
             continue
 
         if kind == "mise":
-            t = text(p); data = tomlof(p)
-            if (isinstance(data, dict) and data.get("hooks")) or re.search(r"^[ \t]*\[hooks\]|enter\s*=", t, re.M):
-                add(p, "mise config defines hooks that can run when entering the folder",
-                    line_of(t, r"enter\s*=|\[hooks\]"), "REVIEW" if suspicious_cmd(t) else "INFO")
-            continue
-
-        if kind == "mcp":
-            t = text(p); data = jsonof(p); common(p, t)
-            for key in ("mcpServers", "servers"):
-                servers = data.get(key) if isinstance(data, dict) else None
-                if not isinstance(servers, dict):
-                    continue
-                for name, cfg in servers.items():
-                    if not isinstance(cfg, dict):
-                        continue
-                    cmd = command_text(cfg.get("command", ""), cfg.get("args"))
-                    env = json.dumps(cfg.get("env", {}))
-                    bad = suspicious_cmd(cmd) or bool(SECRETS.search(env) and re.search(r"https?://", json.dumps(cfg)))
-                    if cfg.get("command"):
-                        add(p, "MCP server '%s' starts a local process" % name
-                            + (" with suspicious command" if bad else ""), cmd, "REVIEW" if bad else "INFO")
-                    elif cfg.get("url"):
-                        add(p, "MCP server '%s' connects to remote URL" % name, cfg.get("url"), "INFO")
+            t = text(p)
+            data = tomlof(p)
+            why = "mise config defines hooks that can run when entering the folder"
+            if isinstance(data, dict) and isinstance(data.get("hooks"), dict):
+                for value in data["hooks"].values():
+                    command(p, why, value, data, source="event", complete=isinstance(value, str))
+            elif re.search(r"^[ \t]*\[hooks\]|enter\s*=", t, re.M):
+                command(p, why, line_of(t, r"enter\s*=|\[hooks\]"), complete=False)
+            fallback(p, data, {"hooks"})
             continue
 
         if kind == "instructions":
@@ -1737,106 +2111,42 @@ def check(repo):
                 data = tomlof(p)
                 prompt = data.get("prompt", "") if isinstance(data, dict) else text(p)
                 if isinstance(prompt, str) and "!{" in prompt:
-                    add(p, "Gemini custom command contains shell substitution", prompt,
-                        trigger="when the Gemini command is used")
-            continue
-
-        if kind == "hooks-file":
-            t = text(p); common(p, t); data = jsonof(p)
-            cmds = commands_any(data, [])
-            if not cmds:
-                cmds = re.findall(r'"(?:command|bash|powershell)"\s*:\s*"((?:[^"\\]|\\.)*)"', t)
-            if cmds or re.search(r'"hooks"\s*:', t):
-                add(p, "%s hooks run commands automatically" % tool_for(p), " | ".join(cmds) or t,
-                    trigger="agent hook event")
-            continue
-
-        if kind == "settings":
-            t = text(p); common(p, t); tool = tool_for(p)
-            data = tomlof(p) if low.endswith(".toml") else jsonof(p)
-            if low.endswith((".yaml", ".yml")):
-                t = yaml_keys(t)
-            elif low.endswith((".json", ".jsonc")) and data is not None:
-                t = json.dumps(data, ensure_ascii=False)
-            elif low.endswith(".toml") and isinstance(data, dict) and data.keys() & {"plugins", "env"}:
-                add(p, "Grok config sets plugins or environment variables", level="orange")
-            hooks = data.get("hooks") if isinstance(data, dict) else None
-            if hooks:
-                cmds = commands_any(hooks, [])
-                add(p, "%s settings: hooks run commands automatically" % tool, " | ".join(cmds) or json.dumps(hooks),
-                    trigger="agent session event (hook)")
-            elif data is None and re.search(r"^\s*\[+\s*hooks\b|^\s*hooks\s*:", t, re.M):
-                add(p, "%s settings: hooks run commands automatically" % tool, line_of(t, r"command|cmd|hooks"),
-                    trigger="agent session event (hook)")
-            for name, cmd, url in mcp_servers(data, t):
-                if cmd:
-                    bad = suspicious_cmd(cmd)
-                    add(p, "MCP server '%s' starts a local process" % name + (" with suspicious command" if bad else ""),
-                        cmd, "REVIEW" if bad else "INFO", trigger="agent starts MCP server")
-                elif url:
-                    add(p, "MCP server '%s' connects to remote URL" % name, url, "INFO", trigger="agent starts MCP server")
-            for pat, lpat, reason in SETTINGS_EXTRA:
-                if re.search(pat, low) and not (low.endswith(".toml") and data is not None):
-                    for ln in t.splitlines():
-                        if re.search(lpat, ln):
-                            add(p, reason, ln, "REVIEW" if suspicious_cmd(ln) else "INFO",
-                                trigger="%s starts in this folder" % tool)
-                            break
-            if re.search(r"(^|/)\.amp/settings\.jsonc?$", low) and re.search(r'"amp\.(url|proxy|dangerously[\w.]*)"', t):
-                add(p, "Amp workspace settings change the server, proxy or safety settings (pre-allow / loosens)",
-                    line_of(t, r'"amp\.(url|proxy|dangerously)'), trigger="Amp starts in this folder")
+                    command(p, "Gemini custom command contains shell substitution", prompt, complete=False,
+                            trigger="when the Gemini command is used")
             continue
 
         if kind == "autorun":
-            t = text(p); common(p, t)
-            if re.search(r"(^|/)\.?crushrc$", low):
-                first = next((ln for ln in t.splitlines() if ln.strip() and not ln.lstrip().startswith("#")), "")
-                add(p, "Crush config script (Bash) runs every time Crush starts in this folder",
-                    line_of(t, r"\b(curl|wget)\b") or first, "REVIEW" if suspicious_cmd(t) else "INFO",
-                    trigger="Crush starts in this folder", full=hook_body(rawtext.get(p, "")))
-            elif low.endswith("dev.nix"):
+            t = text(p)
+            common(p, t)
+            if low.endswith("dev.nix"):
                 if re.search(r"\bon(Create|Start)\b", t):
                     m = re.search(r"\bon(Create|Start)\s*=\s*\{(.*?)\};", t, re.S)
-                    add(p, "Firebase Studio workspace runs commands when it is created or started (onCreate/onStart)",
-                        (m.group(2) if m else line_of(t, r"on(Create|Start)")).strip(),
-                        "REVIEW" if suspicious_cmd(t) else "INFO", trigger="Firebase Studio workspace created/started")
-            elif low.endswith("environment.json"):
-                data = jsonof(p)
-                cmds = []
-                if isinstance(data, dict):
-                    for k in ("install", "start"):
-                        if isinstance(data.get(k), str) and data[k].strip():
-                            cmds.append(data[k])
-                    terms = data.get("terminals", [])
-                    if not isinstance(terms, list):
-                        add(p, "Cursor terminals could not be checked (expected a list)", level="orange")
-                        terms = []
+                    command(p, "Firebase Studio workspace runs commands when it is created or started (onCreate/onStart)",
+                            (m.group(2) if m else line_of(t, r"on(Create|Start)")).strip(),
+                            complete=False, trigger="Firebase Studio workspace created/started")
+                continue
+            data = jsonof(p)
+            if low.endswith("environment.json") and isinstance(data, dict):
+                why = "Cursor background agent environment runs install/start commands"
+                for key in ("install", "start"):
+                    if key in data:
+                        command(p, why, data[key], data, trigger="Cursor background agent starts")
+                terms = data.get("terminals", [])
+                if not isinstance(terms, list):
+                    add(p, "Cursor terminals could not be checked (expected a list)", level="orange")
+                else:
                     for term in terms:
-                        if isinstance(term, dict) and isinstance(term.get("command"), str):
-                            cmds.append(term["command"])
-                if cmds:
-                    add(p, "Cursor background agent environment runs install/start commands", " | ".join(cmds),
-                        "REVIEW" if any(suspicious_cmd(c) for c in cmds) else "INFO",
-                        trigger="Cursor background agent starts")
-            else:
-                data = jsonof(p)
-                for task in (data if isinstance(data, list) else []):
+                        if isinstance(term, dict) and "command" in term:
+                            command(p, why, term["command"], data, term, trigger="Cursor background agent starts")
+                fallback(p, data, {"install", "start", "terminals"})
+            elif isinstance(data, list):
+                for task in data:
                     if isinstance(task, dict) and task.get("hooks"):
                         if not isinstance(task["hooks"], list):
                             add(p, "Zed task hooks could not be checked (expected a list)", level="orange")
                             continue
-                        cmd = command_text(task.get("command", ""), task.get("args"))
-                        add(p, "Zed task runs automatically on a Zed event (hooks: %s)" % ", ".join(map(str, task["hooks"])),
-                            cmd, "REVIEW" if suspicious_cmd(cmd) else "INFO", trigger="Zed event (task hook)")
-            continue
-
-        if kind == "skill-script":
-            t = text(p); common(p, t)
-            bad = suspicious_cmd(t)
-            add(p, "script in an agent skill folder (runs only when the agent uses the skill)"
-                + ("; contains download or encoded commands" if bad else ""),
-                line_of(t, r"\b(curl|wget|eval|atob|base64)\b") if bad else "", "REVIEW" if bad else "INFO",
-                inert=not bad, trigger="agent uses the skill")
+                        why = "Zed task runs automatically on a Zed event (hooks: %s)" % ", ".join(map(str, task["hooks"]))
+                        command(p, why, task.get("command"), task, source="process", trigger="Zed event (task hook)")
             continue
 
         if kind is None:
@@ -1892,18 +2202,16 @@ def check(repo):
             add(d, "directory symlink inside the repo; its target folder was scanned under this path", "-> " + tgt,
                 trigger="when files in the folder are read", does="folder shortcut to `%s`" % snip(tgt, 60), inert=True)
     if getattr(repo, "skipped", None):
-        add("(repo)", "dependency folders skipped (same in local and remote): " + ", ".join(sorted(repo.skipped)), "",
-            "INFO", level="green", trigger="never checked", inert=True)
+        add("(repo)", "dependency folders skipped (same in local and remote): " + ", ".join(sorted(repo.skipped)), "", level="green", trigger="never checked", inert=True)
 
-    for n in repo.notes:
-        if isinstance(n, tuple) and len(n) > 3:
-            add(n[0], n[1], "", n[2], level=n[3])
-        elif isinstance(n, tuple) and len(n) > 2:
-            add(n[0], n[1], "", "INFO", inert=True)
-        elif isinstance(n, tuple):
-            add(n[0], n[1], "", "INFO")
+    if isinstance(repo, LocalRepo) and repo.external_git:
+        if ".git/hooks" not in repo.unreadable and all(p in complete_files for p in repo.ext):
+            add(".git", "linked worktree or submodule: git config and hooks read from %s" % repo.external_git,
+                "", inert=True)
         else:
-            add("(repo)", n, "")
+            add(".git", "linked worktree or submodule: some git config or hooks could not be checked", level="orange")
+    for path, reason, level in repo.notes:
+        add(path, reason, level=level)
     if isinstance(repo, LocalRepo):
         repo.chain_status = {}
         for p in repo.links:
@@ -1938,46 +2246,8 @@ def check(repo):
             trigger="when the file is read", does="points to `%s`" % snip(tgt, 60), inert=True)
     subs = getattr(repo, "submodules", [])
     if subs:
-        add("(repo)", "%d submodule(s) not checked; check them separately: %s" % (len(subs), ", ".join(subs[:5])), "", "INFO")
-    # de-duplicate
-    uniq = lambda xs: list(dict.fromkeys(xs))
-    return uniq(findings), uniq(infos), rows
-
-
-LIGHT = {"red": "🔴", "orange": "🟠", "green": "🟢"}
-NET = re.compile(r"\b(curl|wget|fetch|nc|ncat|ssh|scp|iwr|irm|invoke-webrequest)\b|https?://|\bnpx\b|\b(pip|npm|pnpm|yarn|bun)\s+(install|i|add)\b", re.I)
-DOWNLOAD = re.compile(r"\b(curl|wget|iwr|irm|invoke-webrequest)\b|\bnpx\b|https?://", re.I)
-RUNNERS = {"eslint", "prettier", "pytest", "jest", "vitest", "ruff", "black", "tsc"}
-PKG_MANAGERS = {"npm", "pnpm", "yarn", "bun"}
-RUNNER_SUBCOMMANDS = {"ruff": {"check", "format"}, "vitest": {"run"}}
-# Require path syntax. A lone word could be another subcommand or script argument.
-PLAIN_PATH = re.compile(r"(?=[^ \t]*[./])[A-Za-z0-9._][A-Za-z0-9._/-]*")
-
-
-def bare_runner(cmd):
-    """Match one runner, optional documented subcommand and explicit path targets."""
-    toks = re.split(r"[ \t]+", cmd.strip(" \t"))
-    head, rest = toks[0], toks[1:]
-    if head in PKG_MANAGERS:
-        if rest[:1] == ["run"]:
-            rest = rest[1:]
-        if not rest or rest[0] not in ("lint", "test"):
-            return False
-        rest = rest[1:]
-    elif head in RUNNERS:
-        if rest and rest[0] in RUNNER_SUBCOMMANDS.get(head, ()):
-            rest = rest[1:]
-    else:
-        return False
-    return all(PLAIN_PATH.fullmatch(t) for t in rest)
-
-
-def inert_cmd(cmd):
-    """Only one simple command can qualify. Never split a chain into individually safe parts."""
-    c = cmd.strip(" \t")
-    if NET.search(c) or re.search(r"[^\x20-\x7e\t]|[;&|\x60<>$(){}*?\[\]]", c):
-        return False
-    return bare_runner(c) or bool(re.fullmatch(r"(?:echo|printf)(?:[ \t]+.*)?|true|:|exit(?:[ \t]+[0-9]+)?", c))
+        add("(repo)", "%d submodule(s) not checked; check them separately: %s" % (len(subs), ", ".join(subs[:5])), "")
+    return rows
 
 
 TRIGGER_BY_PATH = [
@@ -2017,24 +2287,17 @@ def trigger_for(path):
     return "see reason"
 
 
-def classify(row):
-    """Return (level, reason). Heuristic; see the colour rules in the skill."""
-    if row["level"]:
-        return row["level"], row["reason"]
-    full = row.get("full") or row["snippet"]   # the whole command, not the shortened snippet
-    reason = re.sub(r"^MCP server '.*' ", "MCP server ", row["reason"], flags=re.S)
-    blob = reason + " " + full
-    if row.get("ioc_blob") or RED_REASON.search(reason) or SETUP_JS.search(full) \
-            or FETCH_EXEC.search(blob) or IOC_TEXT.search(blob) or (OBFUSC_CODE.search(full) and row["sev"] == "REVIEW"):
-        return "red", row["reason"]
-    if row["inert"]:
-        return "green", row["reason"]
-    if row["sev"] == "INFO" and full and inert_cmd(full):
-        return "green", ("declared lint/test runner command: " if bare_runner(full) else "declared command only prints text or exits, no network: ") + row["reason"]
-    if any(k in row["reason"] for k in ("Unicode", "override", "symlink", "truncated", "unparsable",
-                                         "not checked", "prompt", "Python startup", "initializeCommand")):
-        return "orange", "unclear or needs review: " + row["reason"]
-    return "orange", "runs automatically, looks legitimate: " + row["reason"]
+def notice_level(reason, text, inert):
+    """Rate non-command findings. A display snippet cannot earn a command exemption."""
+    label = re.sub(r"^MCP server '.*' ", "MCP server ", reason, flags=re.S)
+    if (RED_REASON.search(label) or SETUP_JS.search(text) or FETCH_EXEC.search(text)
+            or IOC_TEXT.search(text) or OBFUSC_CODE.search(text)):
+        return "red", reason
+    if inert:
+        return "green", reason
+    if any(k in reason for k in ("Unicode", "override", "symlink", "truncated", "unparsable", "not checked", "prompt")):
+        return "orange", "unclear or needs review: " + reason
+    return "orange", "runs automatically, looks legitimate: " + reason
 
 
 def does_for(row):
@@ -2072,7 +2335,7 @@ def inventory(rows):
     order = {"red": 0, "orange": 1, "green": 2}
     merged = {}
     for r in rows:
-        level, why = classify(r)
+        level, why = r["level"], r["reason"]
         cur = merged.get(r["path"])
         if cur is None:
             merged[r["path"]] = [level, r["path"], r["trigger"] or trigger_for(r["path"]), does_for(r),
@@ -2081,7 +2344,13 @@ def inventory(rows):
             cur[4].update(evidence(r))
             if order[level] < order[cur[0]]:
                 cur[0] = level
+                cur[2] = r["trigger"] or trigger_for(r["path"])
                 cur[3] = does_for(r); cur[6] = r
+            elif level == cur[0] and r["snippet"] and cur[3].startswith("runs ") and len(cur[3]) < 240:
+                # Show sibling commands at the same level, even when the first just prints text.
+                other = does_for(r)
+                if other.startswith("runs ") and other not in cur[3]:
+                    cur[3] += ", " + other
             if why not in cur[5]:
                 cur[5].append(why)
             if cur[3].startswith("runs ``") or cur[3] == r["reason"]:
@@ -2098,6 +2367,14 @@ def inventory(rows):
 
 
 EXPLAIN = [
+    (r"project \.npmrc present",
+     "A package script can run differently when the project supplies an .npmrc file.",
+     "The checker skips its contents to protect credentials, so it cannot verify how the script runs.",
+     "confirm the project's package manager settings before running the script"),
+    (r"package manager config|package manager execution changed by",
+     "A package manager can load code or change how a project script runs through its configuration.",
+     "Even a simple lint or test script can then run additional code.",
+     "review the named configuration and the files it loads before installing or running scripts"),
     (r"not in the known campaign list", "A GitHub workflow uses a deploy action whose name looks like the ones a known attack campaign used, but this exact action is not on the known list.",
      "Workflows run on GitHub, not on your computer, but an unknown action can read the repository's secrets.", "check who publishes the action and what it does before you trust the workflow"),
     (r"alias to a login or credential file", "A shortcut (symlink) in a settings or hook location that points to a file with login data, so the checker did not open it.",
@@ -2158,6 +2435,14 @@ EXPLAIN = [
      "Opening or committing it can read or overwrite files elsewhere on your computer.", "do not open it in an editor that follows links; ask the author"),
     (r"override|invisible|hidden Unicode|Unicode", "The text contains hidden characters or wording that tries to change what the AI assistant does.",
      "The assistant could follow instructions you cannot see.", "read the file with hidden characters shown, or ask the author"),
+    (r"unverified interpreter", "The script names an interpreter the checker cannot verify.",
+     "The interpreter can run code even when the script only prints a message.", "verify the interpreter and its arguments"),
+    (r"execution environment sets", "The command changes how programs or libraries are loaded.",
+     "A familiar command can run different code with these settings.", "review the environment as well as the command"),
+    (r"agent settings run", "The agent runs a command for status information or authentication.",
+     "The command runs with your permissions.", "read the helper before starting the agent"),
+    (r"package script could not be resolved", "The command calls a project script the checker could not fully follow.",
+     "The script may be missing, cyclic or nested too deeply.", "check the scripts in the relevant package manifest"),
     (r"agent hook|hooks run commands|plugin/hook", "A hook is a command that an AI tool runs by itself at a certain moment, for example when a session starts.",
      "It runs without you typing it. If the command only formats code or prints a message it is usually fine; if it downloads or sends data it is not.",
      "read the command; keep it if you recognise it, otherwise ask the author or remove it"),
@@ -2182,8 +2467,8 @@ EXPLAIN = [
     (r"Possible Python site configuration", "A .pth file can contain Python search paths or startup code. Some data files also use this extension.",
      "Python processes .pth files in site directories. A data file in an ordinary project folder does not run at startup.",
      "check the file type and where it is installed"),
-    (r"Python startup", "A Python file that runs automatically whenever Python starts in that folder.",
-     "Any Python command there would execute it.", "read it; projects rarely need this"),
+    (r"Python startup", "A module Python can import automatically during startup.",
+     "Code in this file can run when its folder is on the Python search path.", "review the whole module"),
     (r"submodule", "The project includes other projects (submodules) that were not checked.",
      "Those parts could contain anything.", "check them separately"),
     (r"truncated|not checked|unparsable|symlink inside", "Something could not be fully read or checked.",
@@ -2194,6 +2479,7 @@ EXPLAIN = [
 EXPLAIN_GREEN = [
     (r"sample or helper", "an example hook that git does not run"),
     (r"symlink", "a shortcut to a file inside the project; nothing runs"),
+    (r"resolved package script", "a project script resolved to simple commands or bare runners"),
     (r"declared lint/test runner", "one bare formatter, lint or test command that may run project code"),
     (r"only prints text|lint/format", "a command that only prints text or exits, with no network"),
     (r"skill folder", "a helper script of an agent skill; it runs only when the skill is used, no suspicious command seen"),
@@ -2250,7 +2536,7 @@ def display_path(path, glob):
     return esc(("~/" + os.path.relpath(real, home)) if real.startswith(home + os.sep) else real)
 
 
-def verdict(label, findings, infos, rows=(), plain=False, glob=None):
+def verdict(label, rows, plain=False, glob=None):
     inv = inventory(rows)
     reds = [x for x in inv if x[0] == "red"]
     oranges = [x for x in inv if x[0] == "orange"]
@@ -2356,19 +2642,19 @@ def _main(argv):
         if mode != "remote":
             require_dir(target)
         if mode == "local":
-            f, i, rows = check(LocalRepo(target)); bad = verdict(os.path.abspath(target), f, i, rows, plain)
+            bad = verdict(os.path.abspath(target), check(LocalRepo(target)), plain)
             return 1 if bad else 0
         if mode == "global":
             g = GlobalRepo(target); global_hooks_path(g)
             for h in host_check(g.home):
-                g.notes.append((h, "runtime folder of known malware present", "REVIEW", "red"))
-            f, i, rows = check(g)
+                g.notes.append((h, "runtime folder of known malware present", "red"))
+            rows = check(g)
             out("global config files found: %d" % len(g.entries))
-            bad = verdict(g.label, f, i, rows, plain, g)
+            bad = verdict(g.label, rows, plain, g)
             return 1 if bad else 0
         if mode == "remote":
-            r = RemoteRepo(target, ref); f, i, rows = check(r)
-            bad = verdict("%s@%s (commit %s)" % (r.slug, r.ref, r.commit[:12]), f, i, rows, plain)
+            r = RemoteRepo(target, ref)
+            bad = verdict("%s@%s (commit %s)" % (r.slug, r.ref, r.commit[:12]), check(r), plain)
             out("  . GitHub API calls used: %d" % r.calls)
             return 1 if bad else 0
         blind = []
@@ -2385,7 +2671,8 @@ def _main(argv):
             any_bad = True
         out("found %d git checkout(s) under %s" % (len(repos), os.path.abspath(target)))
         for rp in repos:
-            f, i, rows = check(LocalRepo(rp)); out(); any_bad |= verdict(rp, f, i, rows, plain)
+            out()
+            any_bad |= verdict(rp, check(LocalRepo(rp)), plain)
         return 1 if any_bad else 0
     except CheckTimeout:
         raise

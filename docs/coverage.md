@@ -29,7 +29,7 @@ listed risky keys are checked), **autorun** (a script or config entry the tool r
 | JetBrains Junie | `.junie/guidelines.md`, `.junie/guidelines/`, `.junie/rules/`, `.junie/playbook.md`, `AGENTS.md` (instructions); `.junie/mcp/mcp.json` (mcp) | `~/.junie/AGENTS.md`, `~/.junie/mcp/mcp.json` | verified | https://junie.jetbrains.com/docs/guidelines-and-memory.html |
 | Cline | `.clinerules` (file or folder), `.cline/rules/`, workflows (instructions); `.clinerules/hooks/` *(unverified location)* (plugin); `cline_mcp_settings.json` (settings) | `~/.cline/rules/`, `workflows/`, `hooks/`, `data/settings/cline_mcp_settings.json`; `~/Documents/Cline/Rules`, `Hooks`, `Workflows` | partly verified | https://docs.cline.bot/features/cline-rules, https://docs.cline.bot/features/hooks |
 | Roo Code | `.roo/rules/`, `.roo/rules-<mode>/`, `.roorules`, `.roorules-<mode>`, `.roomodes` (instructions); `.roo/mcp.json` (mcp) | `~/.roo/` (rules folders); the global MCP and mode files live in VS Code extension storage and are not read | verified | https://docs.roocode.com/features/custom-instructions, https://docs.roocode.com/features/mcp/using-mcp-in-roo |
-| Continue | `.continue/rules/` (instructions); `.continue/mcpServers/*.yaml` (settings), `*.json` (mcp) | `~/.continue/config.yaml` *(unverified)*, `config.json`, `rules/`, `mcpServers/` | partly verified | https://docs.continue.dev/customize/deep-dives/rules, https://docs.continue.dev/customize/deep-dives/mcp |
+| Continue | `.continue/config.yaml`, `.continue/config.json` (settings), `.continue/rules/` (instructions); `.continue/mcpServers/*.yaml` (settings), `*.json` (mcp) | `~/.continue/config.yaml` *(unverified)*, `config.json`, `rules/`, `mcpServers/` | partly verified | https://docs.continue.dev/customize/deep-dives/rules, https://docs.continue.dev/customize/deep-dives/mcp |
 | Aider | `.aider.conf.yml` (settings: `lint-cmd`, `test-cmd`) | `~/.aider.conf.yml` | verified | https://aider.chat/docs/config/aider_conf.html |
 | Kiro | `.kiro/hooks/*` (hooks); `.kiro/steering/*.md` (instructions); `.kiro/settings/mcp.json` (mcp) | `~/.kiro/hooks/`, `steering/`, `settings/mcp.json` | verified | https://kiro.dev/docs/hooks/, https://kiro.dev/docs/steering/, https://kiro.dev/docs/mcp/configuration/ |
 | Amp | `.amp/settings.json(c)` (settings: `amp.mcpServers`; workspace `amp.url`, `amp.proxy`, `amp.dangerously…` are reported); `AGENTS.md` | `~/.config/amp/settings.json(c)`, `AGENTS.md`; `~/.config/AGENTS.md` | verified | https://ampcode.com/manual |
@@ -44,16 +44,48 @@ listed risky keys are checked), **autorun** (a script or config entry the tool r
 | Firebase Studio (IDX) | `.idx/dev.nix` (autorun: `idx.workspace.onCreate` / `onStart`); `.idx/airules.md`, `airules.md` *(unverified)* (instructions); `.idx/mcp.json` *(unverified)* (mcp) | none | partly verified | https://firebase.google.com/docs/studio/devnix-reference |
 | Windsurf / Devin Desktop | `.windsurf/**/hooks.json` *(unverified location)* (hooks); `.windsurfrules`, `.windsurf/rules/`, `.windsurf/workflows/`, `.devin/rules/`, `.devin/workflows/`, `.devin/global_rules.md` (instructions); `.devin/mcp_config.json`, `mcp_config.local.json`, `.windsurf/mcp.json` (mcp) | `~/.devin/rules/`, `global_rules.md`, `~/.config/devin/mcp_config.json`; *(unverified)* `~/.codeium/windsurf/hooks.json`, `mcp_config.json`, `memories/`, `global_workflows/` | partly verified | https://docs.devin.ai/desktop/devin-local/customizations |
 | Cursor background agent | `.cursor/environment.json` (autorun: `install`, `start`, `terminals[].command`) | none | unverified: from observed usage, not from official docs found | none |
-| Agent skill scripts | scripts (`.sh`, `.py`, `.js`, `.ts`, ...) anywhere under `.<tool>/skills/<skill>/` of Claude Code, Codex, `.agents`, Grok CLI, Gemini CLI, Cursor, Copilot, Qwen Code, OpenCode, Devin, Windsurf, Kiro, Augment, Junie: listed 🟢, 🟠 if they contain download or encoded commands, 🔴 for download-and-run | the same skill folders under the home folder | verified as a folder layout (skills ship helper scripts); behaviour per tool not documented | https://code.claude.com/docs/en/skills |
+| Agent skill scripts | scripts (`.sh`, `.py`, `.js`, `.ts`, ...) anywhere under `.<tool>/skills/<skill>/` of Claude Code, Codex, `.agents`, Grok CLI, Gemini CLI, Cursor, Copilot, Qwen Code, OpenCode, Devin, Windsurf, Kiro, Augment, Junie: shell scripts use the command rules below. Other helpers are 🟢 unless they have an unverified interpreter, download code or contain suspicious indicators | the same skill folders under the home folder | verified as a folder layout (skills ship helper scripts); behaviour per tool not documented | https://code.claude.com/docs/en/skills |
 | Dev Containers | `.devcontainer/devcontainer.json`, `.devcontainer.json` (`initializeCommand` runs on the host, the other `*Command` keys in the container) | none | verified | https://containers.dev/implementors/json_reference/ |
 | Agent plugin manifests | `.<tool>-plugin/*.json` (e.g. `.claude-plugin/plugin.json`), `.github/plugin/plugin.json` (settings: MCP servers, hooks) | inside installed plugin folders (see Grok CLI, Copilot) | verified for Claude Code plugins | https://code.claude.com/docs/en/settings |
 
-The checks of the first version stay as they were: VS Code / Cursor / VSCodium tasks, settings and
-keybindings, GitHub Actions workflows, `package.json` lifecycle scripts, `.pnpmfile.cjs`, direnv, mise,
-git hooks and git config, Python startup files, the known malware loader paths, and any `mcp.json` /
-`.mcp.json`.
+## Command checks
 
-## Generic fallback (tools not in the table)
+- Configured agent event hooks are at least orange. This includes simple print commands, bare
+  runners and calls to project scripts that resolve to a bare runner.
+- Claude Code settings include `statusLine.command`, `apiKeyHelper`, `otelHeadersHelper`,
+  `awsAuthRefresh`, `awsCredentialExport` and `gcpAuthRefresh`. Hook-like keys in unfamiliar
+  settings also receive the generic check.
+- Standalone and embedded MCP definitions use the same command check. It includes argument lists,
+  nested executable paths and environment settings. Changes to program lookup or loading, including
+  `PATH`, `LD_*`, `DYLD_*`, `NODE_OPTIONS` and `PYTHONPATH`, require review.
+  Line matches in YAML or unparsed TOML are incomplete and always require review.
+- VS Code, Cursor and VSCodium tasks match `runOptions.runOn` against `folderOpen` without
+  regard to letter case. The checker also covers editor settings and user keybindings.
+- Git hooks, direnv and other shell scripts qualify for a simple command exemption only when
+  the complete body qualifies and any shebang names a recognized shell. A custom interpreter
+  path ending in `sh` needs review. Python startup modules always need review.
+- Package-manager commands in hooks follow project scripts up to eight levels, including npm's
+  implicit pre- and post-scripts. Unresolved calls and cycles need review. A lifecycle script
+  that delegates to a project script needs review even when the project script runs a bare
+  formatter or test runner. The [runner rules](../README.md#known-limitations) list allowed commands.
+- A project `.npmrc` anywhere in the file listing prevents green for scripts delegated through
+  npm, pnpm or Yarn, including nested calls. The warning appears on the command. An `.npmrc`
+  alone adds no inventory item. The checker never opens it or fetches its blob.
+- Execution settings in other package manager files get their own warning and prevent green
+  for calls through the affected manager. Checks cover `script-shell`, `shell`, `node-options`,
+  `onload-script` and `yarn-path` in `.yarnrc`, and `yarnPath`, `plugins` and `scriptShell` in
+  `.yarnrc.yml`. The checker also flags `.pnpmfile.cjs` itself and hook file settings,
+  `scriptShell` and `nodeOptions` in `pnpm-workspace.yaml`. Settings such as `ignore-scripts=false`
+  in `.yarnrc` and `packageExtensions` in `.yarnrc.yml` alone are fine.
+  These checks recognize common key formats and do not implement a full YAML parser.
+- Git config checks cover `core.hooksPath`, including Husky directories that the scanner skipped.
+  Unreadable external worktree or submodule metadata needs review. Remote symlinks resolve in
+  filesystem order before the scanner reads a target.
+
+Other checks cover GitHub Actions workflows, mise, known malware loader paths
+and any `mcp.json` or `.mcp.json`.
+
+## Generic fallback
 
 - **Config files**: a `.json`, `.jsonc`, `.json5`, `.toml`, `.yaml` or `.yml` file inside a dot-folder (or a
   hidden or agent-named file at the top level) that no row covers is read. It is 🟠 (🔴 if it downloads

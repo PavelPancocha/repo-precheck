@@ -10,14 +10,10 @@ It's built for supply-chain attacks on AI coding setups. In those, a cloned or o
 repository carries agent or editor configuration that runs a command on your machine. Cloning alone
 normally runs nothing from the repository. Opening the folder in an editor or an AI coding agent can.
 
-> **Early version.** An independent review found ways a malicious repo can get past some checks.
-> The confirmed problems were fixed in v1.1.0, but repo-precheck is still a heuristic, so an `OK`
-> result is not a guarantee. Treat `OK` as "nothing obvious found" and still read the hook files
-> yourself. See [Known limitations](#known-limitations).
-
-> **Disclaimer.** repo-precheck is a heuristic, read-only inventory. `OK` means "no known trap
-> found", **not** a guarantee that the repository is safe. Always read anything it lists, and treat
-> unknown code with normal care.
+> **Early version.** Version 1.1.1 fixes cases where the checker missed commands or lost
+> execution details. An `OK` verdict means the checker found no known trap. The scan is
+> heuristic and cannot guarantee safety. Read the listed hooks and commands before trusting
+> a project. See [Known limitations](#known-limitations).
 
 ## How it works
 
@@ -68,8 +64,9 @@ Augment, Firebase Studio and Windsurf / Devin Desktop are only partly covered, b
 paths aren't documented. It also checks agent skill scripts, Cursor background agent settings
 (`.cursor/environment.json`) and plugin manifests.
 
-Tools it doesn't know are checked by a generic fallback. A config file in a dot-folder with
-hook-like keys (`hooks`, `SessionStart`, `mcpServers`, `postCreateCommand`, ...) is at least 🟠.
+The generic fallback checks unknown tool configs and unfamiliar fields in recognized agent settings.
+A hook-like key such as `hooks`, `SessionStart`, `mcpServers` or `postCreateCommand` in an unknown
+tool config can trigger a warning (🟠).
 [docs/coverage.md](docs/coverage.md) lists the paths for each tool, their sources and the known
 gaps.
 
@@ -77,15 +74,16 @@ gaps.
 
 - hooks, settings and plugin scripts of AI coding tools (see above)
 - always-on agent rules and instruction files with prompt injection or hidden Unicode
-- VS Code tasks with `"runOn": "folderOpen"`
-- `package.json` install scripts
+- Claude Code status line commands, API key and telemetry helpers, and authentication refresh or export commands
+- VS Code tasks with a `runOn` value of `folderOpen` in any letter case
+- `package.json` install scripts and project scripts called by hooks or other automatic commands
 - devcontainer commands
 - `.envrc`
 - mise hooks
-- Python startup files (`sitecustomize.py`) and possible site configuration (`*.pth`)
+- Python startup modules (`sitecustomize.py` and `usercustomize.py`) and possible site configuration (`*.pth`)
 - husky, `.githooks` and `.git/hooks`
 - settings in `.git/config` that make git run programs
-- MCP server commands
+- MCP server commands, arguments and environment settings
 - GitHub workflows with known delivery actions
 - symlinks that leave the repository
 - known malicious files and strings (file hashes, strings, loader paths) from published supply-chain campaigns
@@ -96,6 +94,9 @@ A few cases are handled differently:
 - Login and credential files are not opened, also not through a symlink. A plain one selected by a check appears as
   🟢 "login or credential file: not opened on purpose". One in a hook or settings location, or a
   symlink to one, is 🟠, because its content was not checked.
+- The checker never opens or downloads `.npmrc` because it may contain credentials. Its name
+  alone adds no finding. If a command delegates to a project script through npm, pnpm or Yarn,
+  the checker flags the command because `.npmrc` can change how the script runs.
 - A file that can't be read, or that is not a normal file, is 🟠 "file could not be checked".
 - A watched JSON settings file that isn't valid JSON is 🟠 "could not be parsed as JSON".
 - A folder that can't be read is 🟠 "folder could not be read". In `tree` mode, a folder that can't be searched for checkouts prints `REVIEW` and exit code 1.
@@ -109,7 +110,7 @@ The full list is in the manual checklist in [SKILL.md](SKILL.md).
 
 | Color | Level | Meaning |
 |---|---|---|
-| 🟢 | safe / nothing to do | declared but harmless or inert, for example a `.sample` hook, a symlink inside the repository, a command that only prints text or runs a formatter, or one bare lint/test runner command such as `npm test` or `eslint .` (no flags) |
+| 🟢 | safe / nothing to do | a `.sample` hook, a symlink inside the repository, or a Git hook that only prints text or runs a bare lint/test command such as `eslint .` or `vitest run` (no flags) |
 | 🟠 | warning / potential danger | runs automatically but looks legitimate (a normal build `postinstall`, a SessionStart hook running a repo script), or the content is unclear, hidden or could not be read |
 | 🔴 | danger | downloads and runs code (`curl \| sh`), obfuscated code, sends secrets out, a symlink pointing outside the repository, or a file or string known to be malicious |
 
@@ -136,14 +137,11 @@ python3 repo-precheck.py remote owner/repo
 python3 repo-precheck.py local  ~/code/my-project --plain   # plain text instead of a Markdown table
 ```
 
-Download a pinned release:
+For a pinned copy, download `repo-precheck.py` from the v1.1.1 release. Check the download
+against the matching SHA-256 in [docs/RELEASE.md](docs/RELEASE.md) before running it.
 
-```bash
-curl -fsSLO https://raw.githubusercontent.com/PavelPancocha/repo-precheck/v1.1.0/repo-precheck.py
-```
-
-Check the download against the SHA-256 in [docs/RELEASE.md](docs/RELEASE.md) before running it.
-In `remote` mode, the checker uses `gh api` when the GitHub CLI is installed. Otherwise it calls
+Remote mode pins GitHub CLI requests to the public GitHub service even when `GH_HOST` is set.
+Without the CLI, the checker calls
 api.github.com over HTTPS (public repositories only, 60 requests per hour unless `GITHUB_TOKEN` or
 `GH_TOKEN` is set). Supply the repository name or root URL and use `--ref` for a branch or commit.
 Missing tree data and blobs that fail validation give exit code 2.
@@ -164,10 +162,18 @@ there.
 | `repo-precheck.py` | the checker (Python standard library only) |
 | `SKILL.md` | instructions for AI agents, with the same checker embedded |
 | `AGENTS.md` | short pointer for agents |
+| `tests/` | offline regression suite, temporary fixture generator and GitHub API simulator |
+| `.github/workflows/tests.yml` | runs the regression suite and the self-check on push and pull request |
 | `docs/usage.md` | how to use it with different AI tools |
 | `docs/coverage.md` | which AI coding tools and paths are checked, with sources |
 | `docs/RELEASE.md` | release and tag plan, SHA-256 |
 | `docs/how-it-works.svg`, `.png` | diagram |
+
+## Regression tests
+
+Run `PYTHONDONTWRITEBYTECODE=1 python3 tests/run_tool_tests.py` from the project root.
+The suite generates temporary repositories and home folders, scans them as data and simulates
+GitHub responses offline. Permission tests require a non-root account.
 
 ## Known limitations
 
@@ -177,15 +183,33 @@ patterns. It doesn't run the tools it knows about, so it can't see everything th
 - **It only knows what is listed.** It checks the paths in [docs/coverage.md](docs/coverage.md) plus
   a generic fallback for config files in dot-folders and agent-named top-level files. A tool, path or
   trick it doesn't know can be missed, and then the result is `OK`. `OK` means no known trap was found.
-- **Commands are judged by their text.** The checker does not run a shell, follow package scripts
-  or inspect plugins loaded by a runner. Even a bare `npm test` or `pytest` can run project code.
-  Chains, redirects, background commands, substitutions and line continuations need review, even
-  when each command on its own would be safe (🟢). A long base64-like string alone is a warning (🟠).
-- **Only bare runners qualify as safe.** The checker recognizes `eslint`, `prettier`, `pytest`,
-  `jest`, `vitest`, `ruff`, `black` and `tsc`. It accepts `ruff check`, `ruff format`, `vitest run`
-  and `lint` or `test` with `npm`, `pnpm`, `yarn` or `bun` and an optional `run`. A plain path target
-  must contain a dot or slash, as in `.`, `src/` and `tests/test.py`. Flags, `--` and other extra
-  arguments need review. Simple `echo`, `printf`, `true`, `:` and `exit` commands can also qualify.
+- **Command checks are static.** The checker keeps arguments, environment settings, script language,
+  interpreter and resolved file path together. An incomplete extraction, an unrecognized interpreter
+  or a change to how programs are found or loaded (such as `PATH`, `LD_PRELOAD`, `DYLD_*`,
+  `NODE_OPTIONS` or `PYTHONPATH`) needs review. Python startup modules always need review, including
+  those outside the project root. The checker cannot see which executables or plugins a runner loads.
+- **Agent events always need review.** A configured agent hook stays orange even for `echo hi`,
+  `eslint .` or a project script that resolves to a formatter. Danger indicators still make it red.
+- **Bare runners can be green in Git hooks and package scripts.** The list is `eslint`, `prettier`, `pytest`, `jest`, `vitest`,
+  `ruff`, `black` and `tsc`. It allows `ruff check`, `ruff format`, `vitest run` and plain paths
+  containing a dot or slash, such as `.`, `src/` and `tests/test.py`. Flags, `--` and other arguments
+  need review. Simple `echo`, `printf`, `true`, `:` and `exit` commands can also qualify.
+  Chains, redirects, background commands, substitutions and line continuations need review.
+  A long base64-like string alone is a warning.
+- **Package scripts are followed within the snapshot.** For example, `npm run lint` in a Git hook can be
+  green when `lint` runs `eslint .` and no project `.npmrc` or execution override is present.
+  The checker follows named scripts for npm, pnpm, yarn and bun
+  through the project's `package.json`, including npm's implicit `pre<name>` and `post<name>` scripts.
+  A missing or unreadable definition, a cycle or more than eight levels of delegation needs review.
+  Global mode has no project manifest. Workspace selection and custom working directories are
+  outside this check. Install lifecycle scripts that delegate to project scripts always need review,
+  even when the final command is a bare runner. Unreferenced lint and test scripts alone do not trigger a finding.
+- **Package manager settings can change what runs.** A custom shell, startup code, Yarn binary or
+  plugin, or a pnpm hook file needs review even without an install script. The checker names the
+  config in calls through that manager anywhere in the snapshot. It checks selected
+  [execution settings](docs/coverage.md#command-checks) and does not simulate workspace selection.
+- **Remote links** are followed component by component, including directory links before `..`.
+  Unresolved targets, cycles and chains longer than eight links need review.
 - **Known indicators are a fixed list.** The malicious file hashes and strings come from published
   reports (see [Sources](#sources)). New variants with other names or contents are not recognized by
   those rules.
@@ -202,8 +226,10 @@ patterns. It doesn't run the tools it knows about, so it can't see everything th
 - **Skipped folders.** Dependency folders (`node_modules`, `vendor`, `.venv`, ...) are skipped. `tree`
   mode doesn't look for checkouts inside `node_modules`, `.cache` and `.npm`. In `local` mode the git
   metadata of nested checkouts is not checked (use `tree` for that), and submodules are not checked.
-- **git config.** Only the repository's `.git/config` and, in `global` mode, `~/.gitconfig` and
-  `~/.config/git/config` are read. Files pulled in with `[include]` are not followed (that is a
+- **git config.** The checker reads `.git/config`, worktree configuration and hooks, plus
+  `~/.gitconfig` and `~/.config/git/config` in global mode. An inaccessible worktree or submodule
+  Git directory needs review. A Husky `core.hooksPath` is quiet only when the scanner visited
+  the configured directory. Files pulled in with `[include]` are not followed (that is a
   warning in a repository), and the system-wide git config is not read. External Git directories
   must match a linked worktree or submodule layout. Global settings and hook folders outside the
   selected home directory are reported and skipped.
@@ -212,8 +238,9 @@ patterns. It doesn't run the tools it knows about, so it can't see everything th
   extension storage.
 - **TOML.** On Python 3.11 and newer, TOML files are parsed. On 3.9 and 3.10 they are checked with line
   patterns only, so unusual TOML spellings can be missed.
-- **YAML.** The checker recognizes common block and inline command keys. It does not resolve YAML
-  anchors, aliases or tags.
+- **YAML.** The checker recognizes common block and inline command keys. It cannot verify all argument
+  lists and environment mappings, so commands found by line matching always need review.
+  YAML anchors, aliases and tags are not resolved.
 - **Output.** Values that look like tokens or passwords are masked, but masking is best effort. Read
   the output before you share it.
 - **Tested on Linux.** The checker is tested on Linux with Python 3. macOS and Windows should work but
