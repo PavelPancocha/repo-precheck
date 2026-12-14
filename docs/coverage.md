@@ -43,6 +43,8 @@ listed risky keys are checked), **autorun** (a script or config entry the tool r
 | Trae | `.trae/rules/` (instructions); `.trae/mcp.json` (mcp) | `~/.trae/user_rules` | verified | https://docs.trae.ai/ide/rules, https://docs.trae.ai/ide/model-context-protocol |
 | Firebase Studio (IDX) | `.idx/dev.nix` (autorun: `idx.workspace.onCreate` / `onStart`); `.idx/airules.md`, `airules.md` *(unverified)* (instructions); `.idx/mcp.json` *(unverified)* (mcp) | none | partly verified | https://firebase.google.com/docs/studio/devnix-reference |
 | Windsurf / Devin Desktop | `.windsurf/**/hooks.json` *(unverified location)* (hooks); `.windsurfrules`, `.windsurf/rules/`, `.windsurf/workflows/`, `.devin/rules/`, `.devin/workflows/`, `.devin/global_rules.md` (instructions); `.devin/mcp_config.json`, `mcp_config.local.json`, `.windsurf/mcp.json` (mcp) | `~/.devin/rules/`, `global_rules.md`, `~/.config/devin/mcp_config.json`; *(unverified)* `~/.codeium/windsurf/hooks.json`, `mcp_config.json`, `memories/`, `global_workflows/` | partly verified | https://docs.devin.ai/desktop/devin-local/customizations |
+| Cursor background agent | `.cursor/environment.json` (autorun: `install`, `start`, `terminals[].command`) | none | unverified: from observed usage, not from official docs found | none |
+| Agent skill scripts | scripts (`.sh`, `.py`, `.js`, `.ts`, ...) anywhere under `.<tool>/skills/<skill>/` of Claude Code, Codex, `.agents`, Grok CLI, Gemini CLI, Cursor, Copilot, Qwen Code, OpenCode, Devin, Windsurf, Kiro, Augment, Junie: listed 🟢, 🟠 if they contain download or encoded commands, 🔴 for download-and-run | the same skill folders under the home folder | verified as a folder layout (skills ship helper scripts); behaviour per tool not documented | https://code.claude.com/docs/en/skills |
 | Dev Containers | `.devcontainer/devcontainer.json`, `.devcontainer.json` (`initializeCommand` runs on the host, the other `*Command` keys in the container) | none | verified | https://containers.dev/implementors/json_reference/ |
 | Agent plugin manifests | `.<tool>-plugin/*.json` (e.g. `.claude-plugin/plugin.json`), `.github/plugin/plugin.json` (settings: MCP servers, hooks) | inside installed plugin folders (see Grok CLI, Copilot) | verified for Claude Code plugins | https://code.claude.com/docs/en/settings |
 
@@ -67,12 +69,26 @@ git hooks and git config, Python startup files, the AI Hulud loader paths, and a
   configs, and the dot-folders of CI systems and editors (`.github`, `.gitlab`, `.circleci`, `.idea`,
   `.vscode`, `.husky`, `.yarn`, `.storybook`, ...). Ordinary CI workflows keep their existing checks.
 - A file that is the target of a symlink in the repo is checked through the link, not again here.
+- Hidden or agent-named top-level files are candidates too, including `agent.json`, `mcp-servers.json` and
+  `hooks.json`.
+- A candidate over 512 KB is 🟠 "too large to check" (it is not read). Folders whose name contains
+  `cache` are skipped, because tool caches are data, not configuration.
+- Key matching is case-sensitive, like the tools themselves (`Hooks` is not `hooks`).
 
 ## Not read on purpose
 
-Login and account files are never read: `~/.claude.json`, `~/.claude/.credentials.json`,
-`~/.codex/auth.json`, `~/.grok/auth.json`, `~/.copilot/config.json`, `~/.kiro/secrets.json`, browser
-cookies. `.cursor/environment.json` is not checked (no official documentation found).
+Login and credential files are never opened, in any mode: files named `.claude.json`,
+`.credentials.json`, `auth.json`, `oauth_creds.json`, `secrets.json`, `.netrc` / `_netrc`,
+`.git-credentials`, `.pypirc`, `.npmrc`, `credentials` / `credentials.json` / `.toml` / `.yaml`,
+`.config/gh/hosts.yml`, `.docker/config.json` and `.copilot/config.json`. They appear in the inventory as
+🟢 "login or credential file: not opened on purpose".
+
+## Folders that cannot be read
+
+A folder that cannot be listed (usually no read permission) is 🟠 `folder could not be read` with its
+path, in local, tree and global mode, also for watched folders such as `.claude/hooks` (an unreadable
+watched *file* is 🟠 as well). In `tree` mode a folder that could not be searched for git checkouts is
+reported as `REVIEW: <folder>: folder could not be searched for git checkouts ...`.
 
 ## Known gaps
 
