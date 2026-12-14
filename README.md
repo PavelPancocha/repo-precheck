@@ -1,13 +1,14 @@
 # repo-precheck
 
-A small, read-only checker that lists everything in a repository (or in your user-level tool
-settings) that can run automatically or act as a hook: AI-agent hooks, always-on editor rules,
-folder-open tasks, install scripts, git hooks, MCP servers, direnv, mise, Python startup files and
-symlinks. It prints a traffic-light inventory and one verdict: `OK` or `POZOR` (Czech for "attention").
+repo-precheck is a small read-only checker. It lists everything in a repository (or in your
+user-level tool settings) that can run on its own or act as a hook: AI agent hooks and configs,
+always-on editor rules, folder-open tasks, install scripts, git hooks, MCP servers, direnv, mise,
+Python startup files and symlinks. You get a traffic-light inventory, a plain-language explanation
+of each finding, and one verdict, `OK` or `REVIEW`.
 
-It was written with supply-chain campaigns such as **AI Hulud** in mind, where a cloned or opened
-repository carries agent or editor configuration that runs a command on your machine. Cloning runs
-nothing by itself; opening the folder in an editor or an AI coding agent can.
+It's built with supply-chain campaigns like AI Hulud in mind. In those, a cloned or opened
+repository carries agent or editor configuration that runs a command on your machine. Cloning alone
+runs nothing. Opening the folder in an editor or an AI coding agent can.
 
 > **Disclaimer.** repo-precheck is a heuristic, read-only inventory. `OK` means "no known trap
 > found", **not** a guarantee that the repository is safe. Always read anything it lists, and treat
@@ -27,7 +28,7 @@ flowchart LR
   T --> S
   G --> S
   R --> S
-  S --> F["Look for autorun items and hooks<br/>agent hooks, Cursor rules, VS Code tasks,<br/>install scripts, git hooks, MCP, symlinks,<br/>known AI Hulud indicators"]
+  S --> F["Look for autorun items and hooks<br/>AI tool hooks and configs, agent rules, VS Code tasks,<br/>install scripts, git hooks, MCP, symlinks,<br/>known AI Hulud indicators"]
   F --> I["Inventory table<br/>one row per item"]
   I --> C1["🟢 inert or harmless"]
   I --> C2["🟠 runs automatically, looks legitimate or unclear"]
@@ -36,8 +37,8 @@ flowchart LR
   C2 --> V
   C3 --> V
   V -->|"only 🟢 or nothing"| OK["OK"]
-  V -->|"any 🟠, no 🔴"| PR["POZOR: review"]
-  V -->|"any 🔴"| P["POZOR"]
+  V -->|"any 🟠, no 🔴"| PR["REVIEW"]
+  V -->|"any 🔴"| P["REVIEW"]
 ```
 
 ![How repo-precheck works](docs/how-it-works.svg)
@@ -48,24 +49,56 @@ flowchart LR
 |---|---|
 | `local DIR` | one repository (or folder) already on disk |
 | `tree DIR` | every git checkout under a folder, for example `~/code` or `~` |
-| `global [HOME]` | user-level configs: `~/.claude`, `~/.gemini`, `~/.cursor`, `~/.codex`, VS Code / Cursor user settings, global git config and hooks, global MCP configs |
-| `remote owner/repo [--ref REF]` | a GitHub repository before cloning, read through the GitHub API; nothing is cloned or downloaded as an archive |
+| `global [HOME]` | user-level configs of AI coding tools, VS Code / Cursor user settings, global git config and hooks, global MCP configs |
+| `remote owner/repo [--ref REF]` | a GitHub repository before cloning, read through the GitHub API. Nothing is cloned or downloaded as an archive. |
 
 "Check my whole computer" means `tree ~` **and** `global`.
 
+### Supported AI coding tools
+
+The checker knows the config files of many AI coding tools, in repositories and in `global` mode:
+Claude Code, Codex, Cursor, Gemini CLI, Grok CLI, OpenCode, GitHub Copilot, Junie, Roo Code, Aider,
+Kiro, Amp, Goose, Qwen Code, Zed, Warp, Kilo Code, Trae and Dev Containers. Cline, Continue, Crush,
+Augment, Firebase Studio and Windsurf / Devin Desktop are covered in part, because some of their
+paths aren't documented. It also checks agent skill scripts, Cursor background agent settings
+(`.cursor/environment.json`) and plugin manifests.
+
+Tools it doesn't know are covered by a generic fallback. A config file in a dot-folder with
+hook-like keys (`hooks`, `SessionStart`, `mcpServers`, `postCreateCommand`, ...) is at least 🟠.
+The paths for each tool, their sources and the known gaps are listed in
+[docs/coverage.md](docs/coverage.md).
+
 ### What it looks for
 
-Agent hooks in `.claude/settings.json`, `.gemini/settings.json` and `hooks.json`; Cursor rules with
-`alwaysApply` that tell the agent to run commands; VS Code tasks with `"runOn": "folderOpen"`;
-`package.json` install scripts; devcontainer commands; `.envrc`; mise hooks; Python startup files
-(`sitecustomize.py`, `*.pth`); husky, `.githooks` and `.git/hooks`; settings in `.git/config` that
-make git run programs; MCP server commands; GitHub workflows with known delivery actions; prompt
-injection in `AGENTS.md`, `CLAUDE.md` and similar files; symlinks that leave the repository; and
-known AI Hulud file hashes and strings. The full list is in the manual checklist in [SKILL.md](SKILL.md).
+- hooks, settings and plugin scripts of AI coding tools (see above)
+- always-on agent rules and instruction files with prompt injection or hidden Unicode
+- VS Code tasks with `"runOn": "folderOpen"`
+- `package.json` install scripts
+- devcontainer commands
+- `.envrc`
+- mise hooks
+- Python startup files (`sitecustomize.py`, `*.pth`)
+- husky, `.githooks` and `.git/hooks`
+- settings in `.git/config` that make git run programs
+- MCP server commands
+- GitHub workflows with known delivery actions
+- symlinks that leave the repository
+- known AI Hulud file hashes and strings
+- deletion of your home folder or of sensitive folders in it (`rm -rf ~`, `rm -rf ~/.ssh`, ...)
+
+Some things are handled in a special way:
+
+- Login and credential files are never opened. They show up as 🟢 "not opened on purpose".
+- A folder that can't be read is 🟠 "folder could not be read".
+- A config of an unknown tool over 512 KB is 🟠 "too large to check".
+- A target that doesn't exist, isn't a folder or can't be read gives `REVIEW` with
+  "could not complete the check", never `OK`.
+
+The full list is in the manual checklist in [SKILL.md](SKILL.md).
 
 ### Traffic light
 
-| Colour | Meaning |
+| Color | Meaning |
 |---|---|
 | 🟢 | declared but harmless or inert, for example a `.sample` hook, a symlink inside the repository, a lint/format/test command |
 | 🟠 | runs automatically but looks legitimate (a normal build `postinstall`, a SessionStart hook running a repo script), or the content is unclear, hidden or could not be read |
@@ -73,11 +106,13 @@ known AI Hulud file hashes and strings. The full list is in the manual checklist
 
 ### Verdict
 
-- any 🔴 → `POZOR: <reasons>`
-- otherwise any 🟠 → `POZOR: review -- <reasons>` (something runs by itself; read it once)
-- otherwise → `OK`
+- Any 🔴 gives `REVIEW: <reasons>`.
+- Otherwise, any 🟠 gives `REVIEW: <reasons>`. Something runs by itself, so read it once.
+- Otherwise the verdict is `OK`.
 
-Exit code: 0 = OK, 1 = POZOR, 2 = could not check (also treat as POZOR).
+Exit codes are 0 for `OK`, 1 for `REVIEW`, and 2 when the check could not be completed
+(the target could not be checked, the run hit its time limit of 120 seconds, set with
+`REPO_PRECHECK_TIMEOUT`, or the command line was wrong). Treat 2 as `REVIEW` too.
 
 ## Quick start
 
@@ -98,29 +133,18 @@ curl -fsSLO https://raw.githubusercontent.com/<owner>/repo-precheck/v1.0.0/repo-
 ```
 
 Check the download against the SHA-256 in [docs/RELEASE.md](docs/RELEASE.md) before running it.
-In `remote` mode, `gh api` is used when the GitHub CLI is installed; otherwise the checker calls
+In `remote` mode, the checker uses `gh api` when the GitHub CLI is installed. Otherwise it calls
 api.github.com over HTTPS (public repositories only, 60 requests per hour unless `GITHUB_TOKEN` or
 `GH_TOKEN` is set).
 
-**Run it from a neutral folder, not from inside the repository you are checking**, and do not open
-an unchecked repository in an editor or start an AI agent in it first.
+**Run it from a neutral folder, not from inside the repository you're checking.** And don't open
+an unchecked repository in an editor or start an AI agent in it before you've checked it.
 
 ## Use with AI coding agents
 
-See [docs/usage.md](docs/usage.md) for Codex, Claude Code, Cursor, Grok, Grok Bot and ChatGPT.
-Agent instructions are in [SKILL.md](SKILL.md); [AGENTS.md](AGENTS.md) points agents there.
-
-## Česky
-
-repo-precheck je malý nástroj, který **jen čte** a vypíše všechno, co se v repozitáři nebo v
-uživatelském nastavení nástrojů může spustit samo nebo slouží jako hook: hooky AI agentů, stále
-zapnutá pravidla editoru, úlohy spouštěné při otevření složky, instalační skripty, git hooky, MCP
-servery a symlinky. Režimy: `local` (jedna složka), `tree` (všechny checkouty pod složkou),
-`global` (uživatelská nastavení) a `remote` (repozitář na GitHubu přes API, bez klonování).
-Každá položka dostane barvu 🟢 / 🟠 / 🔴 a celek verdikt `OK` nebo `POZOR`.
-
-**Upozornění:** jde o heuristický, pouze čtecí výpis. `OK` znamená „nenašla se známá past“,
-**nikoli** záruku, že je repozitář bezpečný.
+See [docs/usage.md](docs/usage.md) for Codex, Claude Code, Cursor, Grok CLI, Grok Bot, ChatGPT and
+other tools. Agent instructions are in [SKILL.md](SKILL.md), and [AGENTS.md](AGENTS.md) points agents
+there.
 
 ## Files
 
@@ -130,6 +154,7 @@ Každá položka dostane barvu 🟢 / 🟠 / 🔴 a celek verdikt `OK` nebo `POZ
 | `SKILL.md` | instructions for AI agents, with the same checker embedded |
 | `AGENTS.md` | short pointer for agents |
 | `docs/usage.md` | how to use it with different AI tools |
+| `docs/coverage.md` | which AI coding tools and paths are checked, with sources |
 | `docs/RELEASE.md` | release and tag plan, SHA-256 |
 | `docs/how-it-works.svg`, `.png` | diagram |
 
