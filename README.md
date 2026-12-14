@@ -59,14 +59,14 @@ flowchart LR
 The checker knows the config files of many AI coding tools, in repositories and in `global` mode:
 Claude Code, Codex, Cursor, Gemini CLI, Grok CLI, OpenCode, GitHub Copilot, Junie, Roo Code, Aider,
 Kiro, Amp, Goose, Qwen Code, Zed, Warp, Kilo Code, Trae and Dev Containers. Cline, Continue, Crush,
-Augment, Firebase Studio and Windsurf / Devin Desktop are covered in part, because some of their
+Augment, Firebase Studio and Windsurf / Devin Desktop are only partly covered, because some of their
 paths aren't documented. It also checks agent skill scripts, Cursor background agent settings
 (`.cursor/environment.json`) and plugin manifests.
 
-Tools it doesn't know are covered by a generic fallback. A config file in a dot-folder with
+Tools it doesn't know are checked by a generic fallback. A config file in a dot-folder with
 hook-like keys (`hooks`, `SessionStart`, `mcpServers`, `postCreateCommand`, ...) is at least 🟠.
-The paths for each tool, their sources and the known gaps are listed in
-[docs/coverage.md](docs/coverage.md).
+[docs/coverage.md](docs/coverage.md) lists the paths for each tool, their sources and the known
+gaps.
 
 ### What it looks for
 
@@ -86,10 +86,10 @@ The paths for each tool, their sources and the known gaps are listed in
 - known AI Hulud file hashes and strings
 - deletion of your home folder or of sensitive folders in it (`rm -rf ~`, `rm -rf ~/.ssh`, ...)
 
-Some things are handled in a special way:
+A few cases are handled differently:
 
-- Login and credential files are never opened. They show up as 🟢 "not opened on purpose".
-- A folder that can't be read is 🟠 "folder could not be read".
+- Login and credential files are never opened. They show up as 🟢 "login or credential file: not opened on purpose".
+- A folder that can't be read is 🟠 "folder could not be read". In `tree` mode, a folder that can't be searched for checkouts prints `REVIEW` and exit code 1.
 - A config of an unknown tool over 512 KB is 🟠 "too large to check".
 - A target that doesn't exist, isn't a folder or can't be read gives `REVIEW` with
   "could not complete the check", never `OK`.
@@ -110,9 +110,10 @@ The full list is in the manual checklist in [SKILL.md](SKILL.md).
 - Otherwise, any 🟠 gives `REVIEW: <reasons>`. Something runs by itself, so read it once.
 - Otherwise the verdict is `OK`.
 
-Exit codes are 0 for `OK`, 1 for `REVIEW`, and 2 when the check could not be completed
-(the target could not be checked, the run hit its time limit of 120 seconds, set with
-`REPO_PRECHECK_TIMEOUT`, or the command line was wrong). Treat 2 as `REVIEW` too.
+Exit codes are 0 for `OK`, 1 for `REVIEW`, and 2 when the check could not be completed. That
+happens when the target could not be checked, when the run hit its time limit of 120 seconds
+(you can change it with `REPO_PRECHECK_TIMEOUT`, a whole number of seconds), or when the command line was wrong. Treat 2 as
+`REVIEW` too.
 
 ## Quick start
 

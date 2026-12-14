@@ -6,8 +6,8 @@ You can use it in two ways:
 1. **Run it yourself** in a terminal: `python3 repo-precheck.py local <folder>` (see the README).
 2. **Ask an AI agent** that can run commands on your computer to follow `SKILL.md` and run the checker.
 
-The checker only reads files. The AI coding tools whose settings it checks are listed in
-[coverage.md](coverage.md). Whichever tool you use, start it from a neutral folder, not from
+The checker only reads files. [coverage.md](coverage.md) lists the AI coding tools whose
+settings it checks. Whichever tool you use, start it from a neutral folder, not from
 inside the repository you're checking. Don't open an unchecked repository in an editor first.
 
 The notes below describe what each tool can generally do. Features change often and depend on your
