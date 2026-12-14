@@ -10,9 +10,10 @@ It's built for supply-chain attacks on AI coding setups. In those, a cloned or o
 repository carries agent or editor configuration that runs a command on your machine. Cloning alone
 normally runs nothing from the repository. Opening the folder in an editor or an AI coding agent can.
 
-> **Early version.** An independent review found ways a malicious repo can get past some checks,
-> so an `OK` result is not a guarantee. Fixes are coming in v1.1.0. Until then, treat `OK` as
-> "nothing obvious found" and still read the hook files yourself.
+> **Early version.** An independent review found ways a malicious repo can get past some checks.
+> The confirmed problems were fixed in v1.1.0, but repo-precheck is still a heuristic, so an `OK`
+> result is not a guarantee. Treat `OK` as "nothing obvious found" and still read the hook files
+> yourself. See [Known limitations](#known-limitations).
 
 > **Disclaimer.** repo-precheck is a heuristic, read-only inventory. `OK` means "no known trap
 > found", **not** a guarantee that the repository is safe. Always read anything it lists, and treat
@@ -138,7 +139,7 @@ python3 repo-precheck.py local  ~/code/my-project --plain   # plain text instead
 Download a pinned release:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/PavelPancocha/repo-precheck/v1.0.0/repo-precheck.py
+curl -fsSLO https://raw.githubusercontent.com/PavelPancocha/repo-precheck/v1.1.0/repo-precheck.py
 ```
 
 Check the download against the SHA-256 in [docs/RELEASE.md](docs/RELEASE.md) before running it.
