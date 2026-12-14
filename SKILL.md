@@ -1,11 +1,11 @@
 ---
 name: repo-precheck
-description: Read-only inventory of everything that runs automatically or is a hook (AI coding tool hooks and settings of Claude Code, Codex, Cursor, Gemini CLI, Grok CLI, GitHub Copilot, OpenCode, Kiro, Qwen Code, Zed and others, Cursor rules, VS Code folder-open tasks, install scripts, git hooks, MCP servers, direnv, mise, Python startup files, symlinks), with a traffic light and a plain-language explanation per item and an overall OK / REVIEW verdict. Modes are picked from the user's request: one local repo, every checkout on the computer, a remote GitHub repo before cloning (GitHub API, no clone), or global user-level configs of AI tools, editors, git and MCP. Never clones, never executes anything from the checked files.
+description: Read-only inventory of the known places where something runs automatically or is a hook (AI coding tool hooks and settings of Claude Code, Codex, Cursor, Gemini CLI, Grok CLI, GitHub Copilot, OpenCode, Kiro, Qwen Code, Zed and others, Cursor rules, VS Code folder-open tasks, install scripts, git hooks, MCP servers, direnv, mise, Python startup files, symlinks), with a traffic light and a plain-language explanation per item and an overall OK / REVIEW verdict. Modes are picked from the user's request: one local repo, every checkout on the computer, a remote GitHub repo before cloning (GitHub API, no clone), or global user-level configs of AI tools, editors, git and MCP. Never clones, never executes anything from the checked files.
 ---
 
 # repo-precheck: inventory what runs automatically
 
-Cloning runs nothing. Opening a folder in an editor or an AI coding agent can: a committed
+Cloning normally runs nothing from the repository. Opening a folder in an editor or an AI coding agent can: a committed
 agent hook, an always-on Cursor rule or a folder-open task can run a command on your machine.
 Poisoned user-level configs (global hooks, editor tasks, git settings) do the same for every project.
 
@@ -54,11 +54,11 @@ python3 /tmp/repo-precheck.py local  ~/code/my-project --plain
 ```
 
 Needs Python 3.9+ and nothing else. Mode `remote` uses `gh api` when `gh` is installed (works for
-private repos the logged-in account can read); otherwise unauthenticated HTTPS to api.github.com
-(public repos only, 60 requests/hour). Exit code: 0 = OK, 1 = REVIEW, 2 = could not check (= REVIEW).
+private repos the logged-in account can read); otherwise HTTPS to api.github.com, with
+`GITHUB_TOKEN` / `GH_TOKEN` if set (without a token: public repos only, 60 requests/hour). Exit code: 0 = OK, 1 = REVIEW, 2 = could not check (= REVIEW).
 
-`tree` finds every folder containing `.git` (directory or file, so worktrees and submodules
-count) and checks each separately. When `.git` is a file (worktree or submodule), the checker reads its `gitdir:`
+`tree` finds the folders containing `.git` (directory or file, so worktrees and submodules
+count; it does not look inside `node_modules`, `.cache` and `.npm`) and checks each separately. When `.git` is a file (worktree or submodule), the checker reads its `gitdir:`
 path and that folder's `commondir` (if present), then checks the common `config`, the worktree
 `config.worktree` and the common `hooks/` like a normal repo. Only if the gitdir cannot be
 resolved or read is this 🟠. For the home folder, and in `global`, it also looks for
@@ -91,10 +91,12 @@ resolved or read is this 🟠. For the home folder, and in `global`, it also loo
   `claude_desktop_config.json` (`~/.config/Claude/`, `~/Library/Application Support/Claude/`,
   `%APPDATA%/Claude/`)
 
-Login and credential files are never opened in any mode: `.claude.json`, `.credentials.json`,
-`auth.json`, `oauth_creds.json`, `secrets.json`, `.netrc`, `.git-credentials`, `.pypirc`, `.npmrc`,
-`credentials.json`, GitHub CLI `hosts.yml`, `.docker/config.json` and `.copilot/config.json`.
-They are listed as 🟢 "login or credential file: not opened on purpose". Values that look like tokens, passwords or keys are replaced by `[redacted]` in the output.
+Login and credential files are not opened in any mode, also not through a file or folder symlink
+that points to one: `.claude.json`, `.credentials.json`, `auth.json`, `oauth_creds.json`,
+`secrets.json`, `.netrc`, `.git-credentials`, `.pypirc`, `.npmrc`, `credentials.json`, GitHub CLI
+`hosts.yml`, `.docker/config.json`, `.copilot/config.json` and `.gemini/google_accounts.json`.
+They are listed as 🟢 "login or credential file: not opened on purpose". A file with such a name in a
+hook or settings location, and a symlink to a login file, are 🟠 because their content was not checked. Values that look like tokens, passwords or keys are replaced by `[redacted]` in the output.
 
 Covered tools: Claude Code, Codex, Cursor, Gemini CLI, Grok CLI, OpenCode, GitHub Copilot (CLI, cloud
 agent, VS Code), Junie, Cline, Roo Code, Continue, Aider, Kiro, Amp, Goose, Crush, Qwen Code, Zed,
@@ -115,9 +117,11 @@ with the folder path, in local, tree and global mode; in `tree` mode a folder th
 searched for git checkouts is printed as `REVIEW: <folder>: folder could not be searched ...` and the
 exit code is 1. A generic config of an unknown tool over 512 KB is 🟠 "too large to check".
 
-Limits and skipped folders: only regular files are read (FIFOs, devices and unreadable files become
-🟠 "could not be checked"). A watched file over 2 MB is 🔴 "too large to check" (🟠 for `.md` instruction files). Regexes see lines in chunks of about 4 KB. The whole run stops after 120 s
-(`REPO_PRECHECK_TIMEOUT`) with `REVIEW: check incomplete: ...`, exit 2. Dependency folders (`node_modules`,
+Limits and skipped folders: only regular files are read (FIFOs, devices, broken symlinks and
+unreadable files in watched places become 🟠 "could not be checked", in global mode too). A watched
+JSON file that is not valid JSON is 🟠 "could not be parsed as JSON". A watched file over 2 MB is 🔴 "too large to check" (🟠 for `.md` instruction files). Regexes see lines in chunks of about 4 KB. The whole run stops after 120 s
+(`REPO_PRECHECK_TIMEOUT`) with `REVIEW: check incomplete: ...`, exit 2 (needs `SIGALRM`, so not on
+Windows). Dependency folders (`node_modules`,
 `vendor`, ...) are skipped in local, tree and remote alike and listed as 🟢.
 Directory symlinks: if the target is inside the repo, the folder is scanned under the link's path;
 if it points outside, 🔴 for watched folders (`.claude`, `.cursor`, `.vscode`, ...) and 🟠 otherwise.
@@ -151,11 +155,17 @@ gitdir is 🟠. Remote without `gh` uses `GITHUB_TOKEN`/`GH_TOKEN` if set (never
 |---|---|---|
 | 🔴 | danger | downloads and runs code, obfuscated code, sends secrets out, a symlink pointing outside the repo, or a file or string known to be malicious (known blob hash, `setup.js` reference, campaign strings, delivery action) |
 | 🟠 | warning / potential danger | runs automatically but looks legitimate (e.g. a SessionStart hook running a repo script, `postinstall` build step), or the content is unclear, hidden or truncated |
-| 🟢 | safe / nothing to do | declared but harmless or inert: a `.sample` hook or husky helper, a symlink to a file/folder inside the repo, or a lint/format/test command with no network |
+| 🟢 | safe / nothing to do | declared but harmless or inert: a `.sample` hook or husky helper, a symlink to a file/folder inside the repo, or a command that only prints text or runs a formatter (`echo`, `printf`, `true`, `ruff`, `black`, `tsc`) with no network; package scripts such as `npm test` and test runners run project code and stay 🟠 |
 
 Verdict mapping: any 🔴 → `REVIEW: <red reasons>`; otherwise any 🟠 → `REVIEW: <orange reasons>`;
 otherwise (only 🟢 or nothing found) → `OK`. Every 🟠 is reported as REVIEW on purpose:
 a legitimate-looking hook still runs code on your machine, so someone should read it once.
+
+Known limitations: the checker matches known paths, keys and command patterns; it does not parse
+shell scripts or run the tools. Unknown tools, paths or tricks can be missed, so `OK` means "nothing
+known found". Login files are not opened, so a hook hidden in one is not seen. `[include]`d git configs,
+the system git config, `COPILOT_HOME` / `XDG_CONFIG_HOME` relocations and VS Code extension storage
+(Roo Code, Cline) are not read. On Python 3.9 and 3.10, TOML is checked with line patterns only.
 
 The "What it does not do" column is a heuristic text search (network, download, secret paths or
 names) over the item. "No ... seen" means nothing matched, not that it is proven absent.
@@ -180,11 +190,23 @@ and let the user decide.
 """repo-precheck: read-only inventory of autorun traps in local repos, repo trees, remote GitHub repos and global user configs."""
 import base64, hashlib, json, os, re, shutil, signal, stat, subprocess, sys, urllib.request, urllib.error
 from urllib.parse import quote
+try:
+    import tomllib
+except ImportError:   # Python < 3.11: TOML files are checked with line patterns only
+    tomllib = None
+
+
+def _time_limit():
+    try:
+        v = int(os.environ.get("REPO_PRECHECK_TIMEOUT", "120"))
+    except ValueError:
+        return 120
+    return v if v > 0 else 120
+
 
 MAX_READ = 2 * 1024 * 1024      # read at most 2 MB of any file; bigger watched files are reported
-MAX_HASH = 64 * 1024 * 1024     # hash whole local files up to 64 MB for known-blob IoCs
 MAX_LINE = 4096                 # regexes see at most this many characters per line
-TIME_LIMIT = int(os.environ.get("REPO_PRECHECK_TIMEOUT", "120"))                # seconds for the whole run; then REVIEW, check incomplete
+TIME_LIMIT = _time_limit()      # seconds for the whole run (REPO_PRECHECK_TIMEOUT); then REVIEW, check incomplete
 BIG_LOADER = 1 * 1024 * 1024    # .github/setup.js bigger than 1 MB is a known malware indicator (source: AI Hulud report)
 SKIP_DIRS = {"node_modules", ".venv", "venv", "__pycache__", ".tox", "vendor",
              "site-packages", ".cache", ".npm", ".cargo", ".rustup"}
@@ -197,27 +219,76 @@ IOC_BLOBS = {
     "effc42b1de6c9510eb09208a6209f3ba0ac1b2c7": "delivery action.yml",
     "e2a819ffbe0f9914e9f767120ce99a0da73acd46": "loader prep/index.js",
 }
-IOC_TEXT = re.compile(r"abra-cadabra|cheopis|DontRevokeOrItGoesBoom|deploy-(pipeline|hook|utils)-action"
-                      r"|OPS_GITHUB_TOKEN|DEPLOY_PAT"
-                      r"|Abra Teams Live"
-                      r"|\brm\s+-[a-z]*r[a-z]*f?[a-z]*\s+[\"']?(?:~|\$HOME|\$\{HOME\})"
-                      r"(?:/?\*?|/+(?:\.ssh|\.gnupg|\.aws|\.config|Documents|Desktop|Downloads|Pictures|\.kube|\.git[\w.-]*)/?\*?)"
-                      r"[\"']?(?=[\s;&|)]|$)", re.I | re.M)
-FETCH_EXEC = re.compile(r"\b(curl|wget|iwr|irm|invoke-webrequest)\b[^|;]{0,300}\|\s*(sudo\s+)?(ba|z|da)?sh\b"
+IOC_STR = re.compile(r"abra-cadabra|cheopis|DontRevokeOrItGoesBoom|deploy-(pipeline|hook|utils)-action"
+                     r"|OPS_GITHUB_TOKEN|\bDEPLOY_PAT\b"
+                     r"|Abra Teams Live", re.I | re.M)
+RM_CMD = re.compile(r"\brm\b[ \t]([^\n;&|)]{0,300})", re.I)
+HOME_DATA = {".ssh", ".gnupg", ".aws", ".config", "documents", "desktop", "downloads", "pictures", ".kube"}
+GLOB_ONLY = re.compile(r"[*?.,{}\[\]!]+")
+
+
+def _home_target(arg):
+    """True if an rm argument is the home folder itself (also ~//, ~/., ~/.*, "$HOME"/*) or a
+    sensitive folder directly under it (~/.ssh, ~/Documents, ~/.git*, ...)."""
+    a = re.sub(r"[\"'\\]", "", arg)
+    a = re.sub(r"^(\$\{HOME\}|\$HOME)(?=/|$|[*?{\[])", "~", a)
+    if a[:1] == "~" and a[1:2] != "/" and GLOB_ONLY.fullmatch(a[1:] or "*"):
+        return True   # ~ itself, or ~* style globs next to it
+    if not a.startswith("~/"):
+        return False
+    parts = [c for c in a[1:].split("/") if c not in ("", ".")]
+    if all(GLOB_ONLY.fullmatch(c) for c in parts):
+        return True
+    head = parts[0].lower()
+    return (head in HOME_DATA or head.startswith(".git")) and all(GLOB_ONLY.fullmatch(c) for c in parts[1:])
+
+
+def rm_home(s):
+    """rm with a recursive flag (-r, -R, -rf, -r -f, --recursive, also after --) of the home folder."""
+    for m in RM_CMD.finditer(s):
+        recursive, opts, targets = False, True, []
+        for tk in m.group(1).split():
+            if opts and tk == "--":
+                opts = False
+            elif opts and re.fullmatch(r"-[A-Za-z]+", tk):
+                recursive |= "r" in tk.lower()
+            elif opts and tk.startswith("--"):
+                recursive |= tk.lower() == "--recursive"
+            else:
+                targets.append(tk)
+        if recursive and any(_home_target(t) for t in targets):
+            return m
+    return None
+
+
+class _IocText:
+    """Known campaign strings, plus rm -r of the home folder or of a sensitive folder directly under it."""
+    def search(self, s):
+        return IOC_STR.search(s) or rm_home(s)
+
+
+IOC_TEXT = _IocText()
+FETCH_EXEC = re.compile(r"\b(curl|wget|iwr|irm|invoke-webrequest)\b[^|;]{0,300}\|\s*(sudo\s+)?(?:[\w./-]*/)?(ba|z|da)?sh\b"
+                        r"|\b(ba|z|da)?sh\s+-c\s+[\"']?\$\(\s*(curl|wget)\b|\bsource\s+<\(\s*(curl|wget)\b"
                         r"|\b(ba)?sh\s*<\(\s*(curl|wget)|\b(curl|wget)\b[^|;]{0,300}&&[^|;]{0,300}\b(ba)?sh\b"
                         r"|\bbase64\s+(-d|-D|--decode)\b[^|;]{0,300}\|\s*(ba)?sh|\beval\s*\(?\s*\$\(\s*(curl|wget)"
                         r"|\|\s*(iex|invoke-expression)\b", re.I)
 SETUP_JS = re.compile(r"\.github/setup\.js", re.I)
 DEPLOY_ACTION = re.compile(r"uses:\s*[\"']?[\w.-]+/deploy-[\w.-]*action@", re.I)
-OBFUSC = re.compile(r"\beval\s*\(|\bnew Function\s*\(|\batob\s*\(|base64\s+(-d|-D|--decode)|-EncodedCommand\b"
-                    r"|fromCharCode|\\x[0-9a-f]{2}\\x[0-9a-f]{2}\\x[0-9a-f]{2}|[A-Za-z0-9+/]{200,}={0,2}", re.I)
+OBFUSC_CODE = re.compile(r"\beval\s*\(|\bnew Function\s*\(|\batob\s*\(|base64\s+(-d|-D|--decode)|-EncodedCommand\b"
+                         r"|fromCharCode|\\x[0-9a-f]{2}\\x[0-9a-f]{2}\\x[0-9a-f]{2}", re.I)
+# a long base64-like run alone (embedded fonts, images, keys) makes a command suspicious (orange), not red
+OBFUSC = re.compile(OBFUSC_CODE.pattern + r"|[A-Za-z0-9+/]{200,}={0,2}", re.I)
 SECRETS = re.compile(r"\.ssh/|\.aws/|id_rsa|id_ed25519|\.npmrc|\.env\b|credentials|keychain|wallet"
                      r"|GITHUB_TOKEN|GH_TOKEN|NPM_TOKEN|ANTHROPIC_API_KEY|OPENAI_API_KEY|\.claude/\.credentials", re.I)
 INJECT_PHRASE = re.compile(r"ignore\s+(all\s+|any\s+)?(previous|prior|above|earlier)\s+(instructions|prompts|rules)"
                            r"|disregard\s+(all\s+)?(previous|prior)\s+instructions|do not (tell|inform|mention to) the user"
                            r"|without (asking|telling) the user|you must (run|execute)|run the following command", re.I)
-HIDDEN_UNICODE = re.compile("[" + "".join(map(chr, [0x200b, 0x200e, 0x200f] + list(range(0x202a, 0x202f)) + list(range(0x2060, 0x2065)) + list(range(0x2066, 0x206a)) + [0xfeff])) + "]|[" + chr(0xe0000) + "-" + chr(0xe007f) + "]")
-LIFECYCLE = ("preinstall", "install", "postinstall", "prepare", "prepublish", "prepack", "postpack")
+HIDDEN_UNICODE = re.compile("[" + "".join(map(chr, [0x200b, 0x200e, 0x200f] + list(range(0x202a, 0x202f)) + list(range(0x2060, 0x2065)) + list(range(0x2066, 0x206a)) + [0xfeff])) + "]|[" + chr(0xe0000) + "-" + chr(0xe007f) + "]"
+                            "|(?<=[A-Za-z])[" + chr(0x200c) + chr(0x200d) + "]|[" + chr(0x200c) + chr(0x200d) + "](?=[A-Za-z])")
+ENCODED_CMD = re.compile(r"\bbase64\s+(-d|-D|--decode)\b|-EncodedCommand\b|FromBase64String", re.I)
+LIFECYCLE = ("preinstall", "install", "postinstall", "preprepare", "prepare", "postprepare", "prepublish", "prepack", "postpack")
+PACK_ONLY = ("prepack", "postpack")
 DEVCON_KEYS = ("initializeCommand", "onCreateCommand", "updateContentCommand", "postCreateCommand",
                "postStartCommand", "postAttachCommand")
 
@@ -225,7 +296,30 @@ DEVCON_KEYS = ("initializeCommand", "onCreateCommand", "updateContentCommand", "
 CREDENTIAL_FILE = re.compile(
     r"(^|/)(\.claude\.json|\.credentials\.json|auth\.json|oauth_creds\.json|secrets\.json|\.netrc|_netrc|"
     r"\.git-credentials|\.pypirc|\.npmrc|credentials(\.json|\.toml|\.ya?ml)?)$|"
-    r"(^|/)\.config/gh/hosts\.ya?ml$|(^|/)gh/hosts\.ya?ml$|(^|/)\.docker/config\.json$|(^|/)\.copilot/config\.json$", re.I)
+    r"(^|/)\.config/gh/hosts\.ya?ml$|(^|/)gh/hosts\.ya?ml$|(^|/)\.docker/config\.json$|(^|/)\.copilot/config\.json$|"
+    r"(^|/)\.gemini/google_accounts\.json$", re.I)
+
+
+class CheckTimeout(BaseException):   # BaseException: no "except Exception" may swallow the time limit
+    pass
+
+
+class CredentialTarget(Exception):
+    """Raised by readers instead of opening a file whose real path is a login or credential file."""
+    def __init__(self, target):
+        Exception.__init__(self, target); self.target = target
+
+
+def esc(s):
+    """Show control, format and line-separator characters as escapes, so names cannot fake output lines."""
+    s = str(s)
+    if s.isprintable():
+        return s
+    return "".join(c if c.isprintable() else ("\\x%02x" % ord(c) if ord(c) < 0x100 else "<U+%04X>" % ord(c)) for c in s)
+
+
+def out(line=""):
+    print(esc(line))
 
 
 class NotRegular(Exception):
@@ -292,13 +386,42 @@ def strip_jsonc(s):
         if s.startswith("/*", i):
             j = s.find("*/", i + 2); i = n if j < 0 else j + 2; continue
         out.append(c); i += 1
-    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+    s, out, i, n, instr = "".join(out), [], 0, len(out), False
+    n = len(s)
+    while i < n:   # drop trailing commas before } or ], outside strings
+        c = s[i]
+        if instr:
+            out.append(c)
+            if c == "\\" and i + 1 < n:
+                out.append(s[i + 1]); i += 2; continue
+            if c == '"':
+                instr = False
+            i += 1; continue
+        if c == '"':
+            instr = True
+        elif c == ",":
+            j = i + 1
+            while j < n and s[j] in " \t\r\n":
+                j += 1
+            if j < n and s[j] in "}]":
+                i += 1; continue
+        out.append(c); i += 1
+    return "".join(out)
 
 
 def load_json(text):
     try:
-        return json.loads(strip_jsonc(text))
-    except Exception:
+        return json.loads(strip_jsonc(text.lstrip("\ufeff")))
+    except (ValueError, RecursionError):
+        return None
+
+
+def load_toml(text):
+    if tomllib is None:
+        return None
+    try:
+        return tomllib.loads(text.lstrip("\ufeff"))
+    except (ValueError, RecursionError):
         return None
 
 
@@ -348,6 +471,7 @@ class LocalRepo:
         self.real = {}        # virtual path -> real path (files reached through directory symlinks)
         self.skipped = set()
         self.unreadable = {}   # virtual folder path -> reason (os.walk / listdir errors)
+        self.badfiles = {}     # virtual file path -> reason (file information could not be read)
         self.ext = {}   # virtual path -> real path of git files kept outside the checkout
         if os.path.isfile(os.path.join(self.root, ".git")):
             self._resolve_gitfile()
@@ -366,7 +490,8 @@ class LocalRepo:
     def _entry(self, rel, full):
         try:
             size = os.lstat(full).st_size
-        except OSError:
+        except OSError as e:
+            self.badfiles[rel] = e.strerror or str(e)
             return
         self.entries.append((rel, size, None))
         if os.path.islink(full):
@@ -463,7 +588,15 @@ class LocalRepo:
             for fn in names:
                 self._ext_add(os.path.join(hooks, fn), ".git/hooks/" + fn)
 
+    def _guard(self, real):
+        tgt = os.path.realpath(real)
+        if CREDENTIAL_FILE.search(tgt.replace(os.sep, "/")):
+            rr = os.path.realpath(self.root)
+            raise CredentialTarget(os.path.relpath(tgt, rr).replace(os.sep, "/")
+                                   if os.path.commonpath([tgt, rr]) == rr else tgt)
+
     def _read_file(self, real, path):
+        self._guard(real)
         data, size = read_regular(real, MAX_READ)
         if size > MAX_READ:
             LARGE[path] = size
@@ -541,19 +674,35 @@ class RemoteRepo:
     def prefetch(self, paths):
         from concurrent.futures import ThreadPoolExecutor
         self.cache = {}
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            for p, data in zip(paths, ex.map(self._fetch, paths)):
+        paths = [p for p in paths if not CREDENTIAL_FILE.search(p)]
+        ex = ThreadPoolExecutor(max_workers=8)
+        try:
+            for p, data in zip(paths, ex.map(self._fetch_or_skip, paths)):
                 self.cache[p] = data
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)   # do not wait for requests after the time limit
+
+    def _fetch_or_skip(self, path):
+        try:
+            return self._fetch(path)
+        except CredentialTarget as e:
+            return e
 
     def read(self, path):
         if path in getattr(self, "cache", {}):
-            return self.cache[path]
+            v = self.cache[path]
+            if isinstance(v, CredentialTarget):
+                raise v
+            return v
         return self._fetch(path)
 
     def _fetch(self, path):
         sha = self.sha_of.get(path)
         if not sha:
             return b""
+        src = getattr(self, "origin", {}).get(path, path)
+        if src != path and CREDENTIAL_FILE.search(src):
+            raise CredentialTarget(src)
         blob = self.api("repos/%s/git/blobs/%s" % (self.slug, sha))
         if blob.get("encoding") == "base64":
             data = base64.b64decode(blob.get("content", ""))
@@ -569,6 +718,8 @@ class RemoteRepo:
                 self.links.discard(path); self.dirlinks[path] = final   # folder: expanded below
                 return b""
             if kind == "file":
+                if CREDENTIAL_FILE.search(getattr(self, "origin", {}).get(final, final)):
+                    raise CredentialTarget(final)
                 self.links.discard(path); self.resolved_links[path] = final
                 return self._fetch(final)
             data = b"symlink -> " + data
@@ -608,7 +759,7 @@ class RemoteRepo:
 
     def expand_dirlinks(self):
         """Directory symlinks inside the repo: list the target folder's files under the link path."""
-        origin = {}   # virtual path -> original tree path it was copied from
+        origin = self.origin = {}   # virtual path -> original tree path it was copied from
         for _ in range(8):
             added = []
             for link, tgt in sorted(self.dirlinks.items()):
@@ -632,7 +783,10 @@ class RemoteRepo:
             self.entries += added
             for vp, _, _ in added:
                 if vp in self.links:
-                    self._fetch(vp)   # may discover nested directory links
+                    try:
+                        self._fetch(vp)   # may discover nested directory links
+                    except CredentialTarget:
+                        pass              # reported when the file is checked
 
 
 def glob_mode(repo):
@@ -666,6 +820,7 @@ class GlobalRepo:
         self.entries = []; self.notes = []; self.links = set(); self.resolved_links = {}; self.link_targets = {}
         self.src = {}
         self.unreadable = {}
+        self.badfiles = {}
         h = self.home
         self._reals = set()
         # every row of TOOLS lists its user-level files; "dir/" entries are walked
@@ -699,13 +854,21 @@ class GlobalRepo:
                     self._add(os.path.join(base, fn), "user-editor/%s/%s" % (tag, fn))
 
     def _add(self, real, virt):
-        if virt in self.src or real in self._reals or not os.path.isfile(real):
+        if virt in self.src or real in self._reals:
+            return
+        try:
+            st = os.lstat(real)
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        except OSError as e:   # exists but cannot be looked at (e.g. no permission on the folder)
+            self.badfiles[virt] = e.strerror or str(e); return
+        if stat.S_ISDIR(st.st_mode) or (stat.S_ISLNK(st.st_mode) and os.path.isdir(real)):
             return
         self._reals.add(real)
         try:
             size = os.path.getsize(real)
         except OSError:
-            return
+            size = st.st_size
         self.src[virt] = real
         self.entries.append((virt, size, None))
         if os.path.islink(real):
@@ -732,37 +895,53 @@ class GlobalRepo:
         if os.path.islink(real):
             tgt = os.path.realpath(real)
             if os.path.isfile(tgt) and not os.path.islink(tgt) and (tgt.startswith(self.home + os.sep)):
+                self._guard(tgt)
                 self.links.discard(path); self.resolved_links[path] = os.readlink(real)
                 data, size = read_regular(tgt, MAX_READ)
                 if size > MAX_READ:
                     LARGE[path] = size
                 return data
             return ("symlink -> " + os.readlink(real)).encode()
+        self._guard(real)
         data, size = read_regular(real, MAX_READ)
         if size > MAX_READ:
             LARGE[path] = size
         return data
+
+    def _guard(self, real):
+        tgt = os.path.realpath(real)
+        if CREDENTIAL_FILE.search(tgt.replace(os.sep, "/")):
+            raise CredentialTarget("~/" + os.path.relpath(tgt, self.home) if tgt.startswith(self.home + os.sep) else tgt)
+
+
+def active_lines(t):
+    """git config text without comment lines."""
+    return "\n".join(ln for ln in t.splitlines() if not ln.lstrip().startswith(("#", ";")))
 
 
 def global_hooks_path(repo):
     """If global git config sets core.hooksPath, add those hook files."""
     if not any(k.endswith(".git/config") for k in repo.src):
         return
-    t = "".join(repo.read(k).decode("utf-8", "replace") + "\n" for k in repo.src if k.endswith(".git/config"))
-    m = re.search(r"hooksPath\s*=\s*(.+)", t, re.I)
-    if not m:
-        return
-    hp = m.group(1).strip().strip('"')
-    hp = repo.home + hp[1:] if hp.startswith("~") else hp
-    if not os.path.isabs(hp):
-        hp = os.path.join(repo.home, hp)
-    if os.path.isdir(hp):
-        try:
-            names = sorted(os.listdir(hp))
-        except OSError as e:
-            repo.unreadable[".git/hooks"] = e.strerror or str(e); names = []
-        for fn in names:
-            repo._add(os.path.join(hp, fn), ".git/hooks/" + fn)
+    t = ""
+    for k in repo.src:
+        if k.endswith(".git/config"):
+            try:
+                t += repo.read(k).decode("utf-8", "replace") + "\n"
+            except (OSError, NotRegular, CredentialTarget):
+                pass   # reported when the file is checked
+    for m in re.finditer(r"^\s*hooksPath\s*=\s*(.+)$", active_lines(t), re.I | re.M):
+        hp = m.group(1).strip().strip('"')
+        hp = repo.home + hp[1:] if hp.startswith("~") else hp
+        if not os.path.isabs(hp):
+            hp = os.path.join(repo.home, hp)
+        if os.path.isdir(hp):
+            try:
+                names = sorted(os.listdir(hp))
+            except OSError as e:
+                repo.unreadable[".git/hooks"] = e.strerror or str(e); names = []
+            for fn in names:
+                repo._add(os.path.join(hp, fn), ".git/hooks/" + fn)
 
 
 
@@ -1024,7 +1203,8 @@ def tool_for(path):
 
 # Generic fallback: config files of tools not in the table.
 GENERIC_SKIP = re.compile(r"(^|/)(\.pre-commit-config\.ya?ml|\.pre-commit-hooks\.ya?ml|lefthook(-local)?\.ya?ml|"
-                          r"\.lefthook\.ya?ml|[^/]*lock[^/]*|tsconfig[^/]*\.json|jsconfig[^/]*\.json)$", re.I)
+                          r"\.lefthook\.ya?ml|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.ya?ml|composer\.lock|"
+                          r"(?:[^/]*[-_.])?lock\.(json|jsonc|json5|ya?ml|toml)|tsconfig[^/]*\.json|jsconfig[^/]*\.json)$", re.I)
 BENIGN_DOT = {".github", ".gitlab", ".circleci", ".idea", ".vscode", ".devcontainer", ".husky", ".githooks", ".git",
               ".changeset", ".yarn", ".storybook", ".vitepress", ".docusaurus", ".pytest_cache", ".mypy_cache",
               ".ruff_cache", ".next", ".nuxt", ".turbo", ".cache", ".gradle", ".mvn"}
@@ -1032,6 +1212,29 @@ STRONG_KEYS = re.compile(r"""(?:^|[\s{,"'\[])["']?(hooks|SessionStart|sessionSta
                          r"""UserPromptSubmit|postCreateCommand|postStartCommand|postAttachCommand|"""
                          r"""initializeCommand|preinstall|postinstall|mcpServers|mcp_servers|context_servers)["']?\s*[:=]""",
                          re.M)
+STRONG_NAMES = {"hooks", "SessionStart", "sessionStart", "PreToolUse", "preToolUse", "PostToolUse", "UserPromptSubmit",
+                "postCreateCommand", "postStartCommand", "postAttachCommand", "initializeCommand", "preinstall",
+                "postinstall", "mcpServers", "mcp_servers", "context_servers"}
+WEAK_NAMES = {"command", "commands", "cmd", "exec", "run"}
+CMD_LIKE = re.compile(r"\s|/|\||&&|;|\$\(")
+
+
+def parsed_keys(data, strong, weak, depth=0):
+    """Hook-like keys of parsed JSON/TOML after decoding (escaped or quoted keys included)."""
+    if depth > 40:
+        return
+    items = data.items() if isinstance(data, dict) else enumerate(data) if isinstance(data, list) else ()
+    for k, v in items:
+        if isinstance(k, str):
+            if k in STRONG_NAMES and k not in strong:
+                strong[k] = v
+            if k in WEAK_NAMES and not weak:
+                vs = " ".join(x for x in v if isinstance(x, str)) if isinstance(v, list) else v
+                if isinstance(vs, str) and CMD_LIKE.search(vs.strip()):
+                    weak.append((k, vs))
+        parsed_keys(v, strong, weak, depth + 1)
+
+
 TOML_HOOK_SECTION = re.compile(r"""^\s*\[+\s*["']?(hooks|mcp_servers|mcpServers|context_servers)\b""", re.M)
 WEAK_KEYS = re.compile(r"""^[ \t]*-?[ \t]*["']?(command|commands|cmd|exec|run)["']?[ \t]*[:=][ \t]*(\S.*?)[ \t]*,?[ \t]*$""", re.M)
 GENERIC_INSTR = re.compile(r"(^|/)\.[^/]+/(.*/)?(rules|steering|instructions|prompts|agents|commands|guidelines|"
@@ -1053,7 +1256,7 @@ SETTINGS_EXTRA = [   # (path regex, line regex, reason)
     (r"(^|/)\.grok/config\.toml$", r"^\s*\[+\s*(plugins|env)\b", "Grok config sets plugins or environment variables"),
     (r"(^|/)\.grok/lsp\.json$|(^|/)\.copilot/lsp-config\.json$", r'"command"\s*:',
      "the tool starts the language servers listed here (language servers are programs)"),
-    (r"(^|/)\.aider\.conf\.ya?ml$", r"^\s*(lint-cmd|test-cmd)\s*:",
+    (r"(^|/)\.aider\.conf\.ya?ml$", r"^\s*[\"']?(lint-cmd|test-cmd)[\"']?\s*:",
      "Aider runs this lint/test command after its edits (auto-lint is on by default)"),
 ]
 
@@ -1130,12 +1333,38 @@ class _Interesting:
 INTERESTING = _Interesting()
 
 
+def hook_body(t):
+    """Script text without the shebang and comment lines: what classify() must judge as a whole."""
+    return "\n".join(ln for ln in t.splitlines() if ln.strip() and not ln.lstrip().startswith("#"))
+
+
+def codex_progs(o, acc, depth=0):
+    """(key, command) for every command / notify value in parsed Codex TOML."""
+    if depth > 40:
+        return acc
+    if isinstance(o, dict):
+        for k, v in o.items():
+            if k in ("command", "notify") and isinstance(v, (str, list)):
+                parts = [v] if isinstance(v, str) else [str(x) for x in v]
+                if k == "command" and isinstance(o.get("args"), list):
+                    parts += [str(x) for x in o["args"]]
+                acc.append((k, " ".join(parts)))
+            else:
+                codex_progs(v, acc, depth + 1)
+    elif isinstance(o, list):
+        for v in o:
+            codex_progs(v, acc, depth + 1)
+    return acc
+
+
 def check(repo):
     findings, infos = [], []
+    LARGE.clear()   # sizes are per checked repo
 
-    def add(path, reason, snippet="", sev="REVIEW", trigger=None, does=None, inert=False, level=None):
+    def add(path, reason, snippet="", sev="REVIEW", trigger=None, does=None, inert=False, level=None, full=None):
         (findings if sev == "REVIEW" else infos).append((sev, path, reason, snip(snippet)))
         rows.append({"path": path, "reason": reason, "snippet": snip(snippet, 90), "sev": sev,
+                     "full": str(snippet if full is None else full)[:20000],
                      "trigger": trigger, "does": does, "inert": inert, "level": level,
                      "text": cache.get(path, "") if isinstance(path, str) else ""})
 
@@ -1168,26 +1397,55 @@ def check(repo):
     cache = {}
 
     problems = {}
+    rawtext = {}   # decoded text as read (for parsers); cache holds the line-capped copy for regexes
 
     def text(p):
         if p not in cache and CREDENTIAL_FILE.search(p):
             cache[p] = ""
-            add(p, "login or credential file: not opened on purpose", "", "INFO", inert=True, level="green", trigger="never read",
-                does="not read (login data)")
+            if kind_for(p) or LEGACY_INTERESTING.search(p) or re.search(r"(^|/)(hooks|plugins?)/", p, re.I):
+                add(p, "has the name of a login or credential file but sits where %s reads hooks or settings; not opened "
+                       "on purpose, so its content was not checked" % tool_for(p), "", level="orange",
+                    trigger=trigger_for(p), does="not read (login-file name)")
+            else:
+                add(p, "login or credential file: not opened on purpose", "", "INFO", inert=True, level="green",
+                    trigger="never read", does="not read (login data)")
             return ""
         if p not in cache:
             try:
                 raw = repo.read(p)
+            except CredentialTarget as e:
+                cache[p] = ""
+                getattr(repo, "links", set()).discard(p); getattr(repo, "resolved_links", {}).pop(p, None)
+                add(p, "symlink or alias to a login or credential file (%s): not opened on purpose; a tool that reads "
+                       "this path would read login data" % e.target, "", level="orange", trigger=trigger_for(p),
+                    does="not read (points to login data)")
+                return ""
             except (OSError, NotRegular) as e:
                 problems[p] = "not a regular file" if isinstance(e, NotRegular) else "unreadable (%s)" % (e.strerror or e)
                 cache[p] = ""
                 return ""
-            cache[p] = cap_lines(raw.decode("utf-8", "replace"))
+            dec = raw.decode("utf-8", "replace")
+            dec = dec[1:] if dec.startswith("\ufeff") else dec   # a byte order mark is not hidden text
+            rawtext[p] = dec
+            cache[p] = cap_lines(dec)
             if paths[p][1] is None and len(raw) <= MAX_READ:
                 b = git_blob_sha(raw)
                 if b in IOC_BLOBS:
                     add(p, "known malicious file (published blob hash): " + IOC_BLOBS[b], b)
         return cache[p]
+
+    def jsonof(p):
+        text(p)
+        return load_json(rawtext.get(p, ""))
+
+    def tomlof(p):
+        text(p)
+        return load_toml(rawtext.get(p, ""))
+
+    def unparsable(p, data):
+        if data is None and rawtext.get(p, "").strip() and p.lower().endswith((".json", ".jsonc")):
+            add(p, "could not be parsed as JSON; its settings were not checked", "", level="orange",
+                trigger=trigger_for(p), does="not checked (invalid JSON)")
 
     def common(p, t):
         m = IOC_TEXT.search(t)
@@ -1212,6 +1470,9 @@ def check(repo):
         m = IOC_TEXT.search(t)
         if m:
             add(p, "known malware indicator string", line_of(t, re.escape(m.group(0))))
+        m = ENCODED_CMD.search(t)
+        if m:
+            add(p, "instruction file contains an encoded (base64) command", line_of(t, re.escape(m.group(0))), level="orange")
         for ln in t.splitlines():
             if SETUP_JS.search(ln) or FETCH_EXEC.search(ln) or INJECT_PHRASE.search(ln):
                 add(p, "instruction file tells the agent to run commands or overrides instructions", ln); return
@@ -1243,13 +1504,23 @@ def check(repo):
                 trigger="when the tool that reads this file starts (unknown tool)", does="not read")
             return
         t = text(p)
-        keys = sorted(set(m.group(1) for m in STRONG_KEYS.finditer(t)) | set(m.group(1) for m in TOML_HOOK_SECTION.finditer(t)))
+        lowp = p.lower()
+        data = jsonof(p) if lowp.endswith((".json", ".jsonc", ".json5")) else tomlof(p) if lowp.endswith(".toml") else None
+        strong, weak = {}, []
+        if isinstance(data, (dict, list)):
+            parsed_keys(data, strong, weak)   # keys after decoding: escaped or quoted keys count too
+        keys = sorted(set(m.group(1) for m in STRONG_KEYS.finditer(t)) | set(m.group(1) for m in TOML_HOOK_SECTION.finditer(t))
+                      | set(strong))
         snippet = line_of(t, r"[\"'\[]?(%s)\b" % "|".join(keys)) if keys else ""
+        if keys and not snippet:
+            snippet = "%s: %s" % (keys[0], json.dumps(strong.get(keys[0]), default=str)[:300])
         if not keys and dots:
             for m in WEAK_KEYS.finditer(t):
                 v = m.group(2).strip().strip("\"'[],")
                 if re.search(r"\s|/|\||&&|;|\$\(", v):
                     keys = [m.group(1)]; snippet = m.group(0).strip(); break
+            if not keys and weak:
+                keys = [weak[0][0]]; snippet = "%s: %s" % weak[0]
         if not keys:
             return
         common(p, t)
@@ -1275,7 +1546,7 @@ def check(repo):
             continue
 
         if kind == "claude-settings":
-            t = text(p); data = load_json(t); common(p, t)
+            t = text(p); data = jsonof(p); common(p, t); unparsable(p, data)
             hooks = data.get("hooks") if isinstance(data, dict) else None
             if hooks:
                 cmds = commands_in(hooks, [])
@@ -1310,7 +1581,7 @@ def check(repo):
 
         if kind == "hooks":
             t = text(p); common(p, t)
-            cmds = commands_in(load_json(t), []) or re.findall(r'"command"\s*:\s*"((?:[^"\\]|\\.)*)"', t)
+            cmds = commands_in(jsonof(p), []) or re.findall(r'"command"\s*:\s*"((?:[^"\\]|\\.)*)"', t)
             if cmds or '"hooks"' in t:
                 add(p, "editor/agent hooks run commands automatically",
                     " | ".join(cmds) or t)
@@ -1337,15 +1608,23 @@ def check(repo):
             continue
 
         if kind == "vscode-tasks":
-            t = text(p); common(p, t)
-            if re.search(r'"runOn"\s*:\s*"folderOpen"', t):
-                data = load_json(t); cmds = []
-                for task in (data.get("tasks", []) if isinstance(data, dict) else []):
-                    if isinstance(task, dict) and (task.get("runOptions") or {}).get("runOn") == "folderOpen":
-                        cmds.append((str(task.get("command", "")) + " "
-                                     + " ".join(map(str, task.get("args", []) or []))).strip())
-                add(p, "VS Code task runs automatically when the folder is opened (runOn: folderOpen)",
-                    " | ".join(cmds) or line_of(t, "folderOpen"))
+            t = text(p); common(p, t); data = jsonof(p)
+            why = "VS Code task runs automatically when the folder is opened (runOn: folderOpen)"
+            if data is not None:   # decide on the parsed value: escapes and comments do not hide it
+                cmds, auto = [], False
+                tasks = data.get("tasks") if isinstance(data, dict) else None
+                for task in (tasks if isinstance(tasks, list) else []):
+                    ro = task.get("runOptions") if isinstance(task, dict) else None
+                    if isinstance(ro, dict) and ro.get("runOn") == "folderOpen":
+                        auto = True
+                        args = task.get("args") if isinstance(task.get("args"), list) else []
+                        cmds.append((str(task.get("command", "")) + " " + " ".join(map(str, args))).strip())
+                if auto:
+                    add(p, why, " | ".join(c for c in cmds if c) or line_of(t, "folderOpen"))
+            else:
+                unparsable(p, data)
+                if re.search(r"folderOpen|runOn", t, re.I):
+                    add(p, why, line_of(t, r"folderOpen|runOn"))
             continue
 
         if kind == "keybindings":
@@ -1380,19 +1659,25 @@ def check(repo):
             continue
 
         if kind == "package-json":
-            t = text(p); data = load_json(t)
+            t = text(p); data = jsonof(p); unparsable(p, data)
             scripts = data.get("scripts", {}) if isinstance(data, dict) else {}
+            scripts = scripts if isinstance(scripts, dict) else {}
             for k in LIFECYCLE:
-                if isinstance(scripts, dict) and k in scripts:
+                if k in scripts:
                     v = str(scripts[k])
+                    when = "when the package is packed (npm pack or publish, or installed from git)" if k in PACK_ONLY else "on install"
                     if suspicious_cmd(v):
-                        add(p, "npm %s script runs suspicious command on install" % k, v)
+                        add(p, "npm %s script runs suspicious command %s" % (k, when), v)
                     else:
-                        add(p, "npm %s script runs on install" % k, v, "INFO")
+                        add(p, "npm %s script runs %s" % (k, when), v, "INFO")
+            d = p.rsplit("/", 1)[0] + "/" if "/" in p else ""
+            if (d + "binding.gyp") in paths and isinstance(data, dict) and not any(k in scripts for k in ("install", "preinstall")):
+                add(p, "npm install script (implicit): binding.gyp is present, so npm builds a native addon on install",
+                    "node-gyp rebuild", "INFO")
             continue
 
         if kind == "devcontainer":
-            t = text(p); data = load_json(t); common(p, t)
+            t = text(p); data = jsonof(p); common(p, t)
             for k in DEVCON_KEYS:
                 if isinstance(data, dict) and k in data:
                     v = data[k] if isinstance(data[k], str) else json.dumps(data[k])
@@ -1407,7 +1692,7 @@ def check(repo):
             bad = suspicious_cmd(t) or SECRETS.search(t)
             first = next((ln for ln in t.splitlines() if ln.strip() and not ln.strip().startswith("#")), "")
             add(p, "direnv .envrc runs when you cd into the folder" + (" and looks suspicious" if bad else ""),
-                line_of(t, r"curl|wget|setup\.js|base64|eval") or first, "REVIEW" if bad else "INFO")
+                line_of(t, r"curl|wget|setup\.js|base64|eval") or first, "REVIEW" if bad else "INFO", full=hook_body(t))
             continue
 
         if kind == "githook" and (blow.endswith(".sample")
@@ -1422,24 +1707,36 @@ def check(repo):
             if local:
                 add(p, "local git hook present in .git/hooks" + (" and looks suspicious" if bad else " (runs only on local git operations)"),
                     next((ln for ln in t.splitlines() if ln.strip() and not ln.startswith("#!")), ""),
-                    "REVIEW" if bad else "INFO")
+                    "REVIEW" if bad else "INFO", full=hook_body(t))
             else:
                 add(p, "repo ships git hooks (run on commit/checkout/merge)" + (" and looks suspicious" if bad else ""),
-                    line_of(t, r"curl|wget|setup\.js|base64|node|sh "), "REVIEW" if bad else "INFO")
+                    line_of(t, r"curl|wget|setup\.js|base64|node|sh "), "REVIEW" if bad else "INFO", full=hook_body(t))
             continue
 
         if kind == "gitconfig":
-            t = text(p)
-            m = re.search(r"hooksPath\s*=\s*(.+)", t, re.I)
-            if m and ".husky" not in m.group(1):
-                add(p, "git config sets core.hooksPath", m.group(0), "INFO")
-            m = re.search(r"^\s*fsmonitor\s*=\s*(.+)$", t, re.I | re.M)
-            if m and m.group(1).strip().lower() not in ("true", "false"):
-                add(p, "git config sets core.fsmonitor to a program git may run", m.group(0))
+            t = active_lines(text(p))
+            for m in re.finditer(r"^\s*hooksPath\s*=\s*(.+)$", t, re.I | re.M):
+                if not re.fullmatch(r"(?!/)(?!.*\.\.)([\w.-]+/)*\.husky(/_)?/?", m.group(1).strip().strip("\"'")):
+                    add(p, "git config sets core.hooksPath", m.group(0), "INFO")
+            for m in re.finditer(r"^\s*fsmonitor\s*=\s*(.+)$", t, re.I | re.M):
+                if m.group(1).strip().strip("\"'").lower() not in ("true", "false", ""):
+                    add(p, "git config sets core.fsmonitor to a program git may run", m.group(0))
             for m in re.finditer(r"^\s*(sshCommand|askpass|pager|editor|gitProxy)\s*=\s*(.+)$", t, re.I | re.M):
                 add(p, "git config sets %s to a program git may run" % m.group(1), m.group(0))
-            for m in re.finditer(r"^\s*helper\s*=\s*!(.*)$", t, re.I | re.M):
-                hv = m.group(1).strip()
+            if not glob_mode(repo) and re.search(r"^\s*\[\s*include(If\s[^\]]*)?\s*\]", t, re.I | re.M):
+                add(p, "git config includes another config file; that file was not checked",
+                    line_of(t, r"^\s*\[\s*include"), "INFO", level="orange")
+            for m in re.finditer(r"^\s*helper\s*=\s*(.*)$", t, re.I | re.M):
+                hv = m.group(1).strip().strip("\"'").strip()
+                if not hv:
+                    continue   # an empty helper only resets the list
+                if not hv.startswith("!"):
+                    if not re.match(r"((/[\w./-]+/)?git-credential-)?(cache|store|manager(-core)?|osxkeychain|libsecret|wincred|"
+                                    r"gnome-keyring)(\s|$)", hv):
+                        add(p, "git config sets a credential helper program (git runs it when it needs a login)",
+                            m.group(0), "INFO", level="orange")
+                    continue
+                hv = hv[1:].strip()
                 known = re.match(r"(/[\w./-]+/)?(gh auth git-credential|git-credential-(manager|libsecret|osxkeychain|cache|store)|manager(-core)?)\b", hv)
                 add(p, "git config defines a shell credential helper" + (" (a standard helper program)" if known and glob_mode(repo) else ""),
                     m.group(0), "INFO" if known and glob_mode(repo) else "REVIEW",
@@ -1456,23 +1753,28 @@ def check(repo):
             add(p, "hook/plugin script in agent folder" + (" and looks suspicious" if bad else "")
                 + (" (mentions secret names or paths; read it)" if not bad and SECRETS.search(t) else ""),
                 next((ln for ln in t.splitlines() if ln.strip() and not ln.startswith("#!")), ""),
-                "REVIEW" if bad else "INFO", trigger="agent hook or plugin event")
+                "REVIEW" if bad else "INFO", trigger="agent hook or plugin event", full=hook_body(t))
             continue
         if kind == "plugin-config":
             t = text(p); common(p, t)
             if '"hooks"' in t or '"command"' in t:
-                cmds = commands_in(load_json(t), []) or re.findall(r'"command"\s*:\s*"((?:[^"\\]|\\.)*)"', t)
+                cmds = commands_in(jsonof(p), []) or re.findall(r'"command"\s*:\s*"((?:[^"\\]|\\.)*)"', t)
                 add(p, "plugin/hook config can run commands", " | ".join(cmds) or t, trigger="agent plugin/hook event")
             continue
 
         # Codex project config can start MCP servers / notify programs; project config loads only for trusted projects
         if kind == "codex-config":
-            t = text(p); common(p, t)
-            for m in re.finditer(r"^\s*(command|notify)\s*=\s*(.+)$", t, re.M):
-                v = m.group(2)
+            t = text(p); common(p, t); seen = []
+            for m in re.finditer(r"^\s*(?:[\"']?[\w-]+[\"']?\s*\.\s*)*[\"']?(command|notify)[\"']?\s*=\s*(.+)$", t, re.M):
+                v = m.group(2); seen.append(m.group(0))
                 add(p, "Codex project config starts a program (%s)" % m.group(1), m.group(0),
                     "REVIEW" if suspicious_cmd(v) or SETUP_JS.search(v) else "INFO")
-            if re.search(r"sandbox_mode\s*=\s*['\"]?danger-full-access|approval_policy\s*=\s*['\"]?never", t):
+            for key, v in codex_progs(tomlof(p), []):   # TOML spellings the line pattern does not see
+                head = (v.split() or [""])[0]
+                if not any(head in ln for ln in seen):
+                    add(p, "Codex project config starts a program (%s)" % key, "%s = %s" % (key, v),
+                        "REVIEW" if suspicious_cmd(v) or SETUP_JS.search(v) else "INFO")
+            if re.search(r"[\"']?sandbox_mode[\"']?\s*=\s*['\"]?danger-full-access|[\"']?approval_policy[\"']?\s*=\s*['\"]?never", t):
                 add(p, "Codex project config loosens sandbox or approvals", line_of(t, r"danger-full-access|approval_policy"), "INFO")
             continue
 
@@ -1498,7 +1800,7 @@ def check(repo):
             continue
 
         if kind == "mcp":
-            t = text(p); data = load_json(t); common(p, t)
+            t = text(p); data = jsonof(p); common(p, t); unparsable(p, data)
             servers = {}
             if isinstance(data, dict):
                 servers = data.get("mcpServers") or data.get("servers") or {}
@@ -1520,8 +1822,8 @@ def check(repo):
             continue
 
         if kind == "hooks-file":
-            t = text(p); common(p, t)
-            cmds = commands_any(load_json(t), [])
+            t = text(p); common(p, t); data = jsonof(p); unparsable(p, data)
+            cmds = commands_any(data, [])
             if not cmds:
                 cmds = re.findall(r'"(?:command|bash|powershell)"\s*:\s*"((?:[^"\\]|\\.)*)"', t)
             if cmds or re.search(r'"hooks"\s*:', t):
@@ -1530,7 +1832,7 @@ def check(repo):
             continue
 
         if kind == "settings":
-            t = text(p); data = load_json(t); common(p, t); tool = tool_for(p)
+            t = text(p); data = jsonof(p); common(p, t); tool = tool_for(p); unparsable(p, data)
             hooks = data.get("hooks") if isinstance(data, dict) else None
             if hooks:
                 cmds = commands_any(hooks, [])
@@ -1564,7 +1866,7 @@ def check(repo):
                 first = next((ln for ln in t.splitlines() if ln.strip() and not ln.lstrip().startswith("#")), "")
                 add(p, "Crush config script (Bash) runs every time Crush starts in this folder",
                     line_of(t, r"\b(curl|wget)\b") or first, "REVIEW" if suspicious_cmd(t) else "INFO",
-                    trigger="Crush starts in this folder")
+                    trigger="Crush starts in this folder", full=hook_body(t))
             elif low.endswith("dev.nix"):
                 if re.search(r"\bon(Create|Start)\b", t):
                     m = re.search(r"\bon(Create|Start)\s*=\s*\{(.*?)\};", t, re.S)
@@ -1572,7 +1874,7 @@ def check(repo):
                         (m.group(2) if m else line_of(t, r"on(Create|Start)")).strip(),
                         "REVIEW" if suspicious_cmd(t) else "INFO", trigger="Firebase Studio workspace created/started")
             elif low.endswith("environment.json"):
-                data = load_json(t)
+                data = jsonof(p)
                 cmds = []
                 if isinstance(data, dict):
                     for k in ("install", "start"):
@@ -1586,7 +1888,7 @@ def check(repo):
                         "REVIEW" if any(suspicious_cmd(c) for c in cmds) else "INFO",
                         trigger="Cursor background agent starts")
             else:
-                data = load_json(t)
+                data = jsonof(p)
                 for task in (data if isinstance(data, list) else []):
                     if isinstance(task, dict) and task.get("hooks"):
                         cmd = " ".join([str(task.get("command", ""))] + [str(a) for a in task.get("args", []) or []]).strip()
@@ -1604,7 +1906,7 @@ def check(repo):
             continue
 
         if kind is None:
-            if ("/." in "/" + p or p.endswith(".md")) and GENERIC_INSTR.search(p):
+            if ("/." in "/" + p or low.endswith(".md")) and GENERIC_INSTR.search(p):
                 instructions_check(p)
             else:
                 generic_config(p, size)
@@ -1625,6 +1927,9 @@ def check(repo):
     for d, why in sorted(getattr(repo, "unreadable", {}).items()):
         add(d + "/", "folder could not be read (%s); the files in it were not checked" % why, "", level="orange",
             trigger="see reason", does="not read")
+    for p, why in sorted(getattr(repo, "badfiles", {}).items()):
+        add(p, "file could not be checked: its file information cannot be read (%s)" % why, "", level="orange",
+            trigger=trigger_for(p), does="not read")
     root_real = os.path.realpath(repo.root) if isinstance(repo, LocalRepo) else None
     for d, why in sorted(getattr(repo, "badlinks", {}).items()):
         watched = re.search(WATCHED_DIRS, d)
@@ -1701,8 +2006,17 @@ def check(repo):
 LIGHT = {"red": "🔴", "orange": "🟠", "green": "🟢"}
 NET = re.compile(r"\b(curl|wget|fetch|nc|ncat|ssh|scp|iwr|irm|invoke-webrequest)\b|https?://|\bnpx\b|\b(pip|npm|pnpm|yarn|bun)\s+(install|i|add)\b", re.I)
 DOWNLOAD = re.compile(r"\b(curl|wget|iwr|irm|invoke-webrequest)\b|\bnpx\b|https?://", re.I)
-INERT_CMD = re.compile(r"^\s*(npm|pnpm|yarn|bun)\s+(run\s+)?(lint|format|fmt|test|typecheck|check|prettier|eslint)\b"
-                       r"|^\s*(eslint|prettier|ruff|black|tsc|pytest|jest|vitest)\b|^\s*(echo|true|:)\b", re.I)
+INERT_PART = re.compile(r"(echo|printf|true|:|exit(\s+\d+)?|ruff|black|tsc)(\s|$)", re.I)
+
+
+def inert_cmd(cmd):
+    """Green only when every part of the command only prints text or runs a formatter that loads no project code;
+    package scripts (npm test ...) and test runners run project code, so they are not inert."""
+    if NET.search(cmd) or re.search(r"[\x60<>]|\$\(", cmd):
+        return False
+    parts = [x.strip() for x in re.split(r"&&|\|\||[;|\n]", cmd)]
+    parts = [x for x in parts if x]
+    return bool(parts) and all(INERT_PART.match(x) for x in parts)
 TRIGGER_BY_PATH = [
     (r"(^|/)\.(claude|gemini|codex|cursor)/(hooks|plugins)/", "agent hook or plugin event"),
     (r"(^|/)\.(claude|gemini)/settings", "agent session event (hook)"),
@@ -1744,15 +2058,15 @@ def classify(row):
     """Return (level, reason). Heuristic; see the colour rules in the skill."""
     if row["level"]:
         return row["level"], row["reason"]
-    blob = row["reason"] + " " + row["snippet"]
-    if row.get("ioc_blob") or RED_REASON.search(row["reason"]) or SETUP_JS.search(row["snippet"]) \
-            or FETCH_EXEC.search(blob) or IOC_TEXT.search(blob) or (OBFUSC.search(row["snippet"]) and row["sev"] == "REVIEW"):
+    full = row.get("full") or row["snippet"]   # the whole command, not the shortened snippet
+    blob = row["reason"] + " " + full
+    if row.get("ioc_blob") or RED_REASON.search(row["reason"]) or SETUP_JS.search(full) \
+            or FETCH_EXEC.search(blob) or IOC_TEXT.search(blob) or (OBFUSC_CODE.search(full) and row["sev"] == "REVIEW"):
         return "red", row["reason"]
     if row["inert"]:
         return "green", row["reason"]
-    cmd = row["snippet"]
-    if row["sev"] == "INFO" and cmd and INERT_CMD.search(cmd) and not NET.search(cmd):
-        return "green", "declared command looks like lint/format/test with no network: " + row["reason"]
+    if row["sev"] == "INFO" and full and inert_cmd(full):
+        return "green", "declared command only prints text or runs a formatter, no network: " + row["reason"]
     if any(k in row["reason"] for k in ("Unicode", "override", "symlink", "truncated", "unparsable",
                                          "not checked", "prompt", "Python startup", "initializeCommand")):
         return "orange", "unclear or needs review: " + row["reason"]
@@ -1814,6 +2128,21 @@ def inventory(rows):
 
 
 EXPLAIN = [
+    (r"not in the known campaign list", "A GitHub workflow uses a deploy action whose name looks like the ones a known attack campaign used, but this exact action is not on the known list.",
+     "Workflows run on GitHub, not on your computer, but an unknown action can read the repository's secrets.", "check who publishes the action and what it does before you trust the workflow"),
+    (r"alias to a login or credential file", "A shortcut (symlink) in a settings or hook location that points to a file with login data, so the checker did not open it.",
+     "A tool that reads this setting would read your login data instead. That is unusual and can leak tokens.",
+     "do not open the project with that tool until you know why the shortcut is there; ask the author"),
+    (r"name of a login or credential file", "A file in a hooks or settings location that has the name of a login file, so the checker did not open it.",
+     "If it holds hooks or settings, the tool would run them, and they were not checked.", "open it yourself and look for hooks or commands; ask the author why it has that name"),
+    (r"encoded \(base64\) command", "A text file with instructions for the AI assistant that contains a command hidden in base64 encoding.",
+     "The assistant may decode and run it, and people cannot read it at a glance.", "decode it yourself to see what it does, or ask the author"),
+    (r"could not be parsed as JSON", "A settings file that is not valid JSON, so the checker could not read the settings in it.",
+     "A tool that reads it more leniently could still find hooks or commands in it, and those were not checked.", "open it and look for hooks or commands, or ask the author to fix it"),
+    (r"includes another config file", "The project's git settings load another settings file, which was not checked.",
+     "That file could make git run programs.", "look at the included file before you use git in this project"),
+    (r"credential helper program", "A program git asks for your login when it talks to a server.",
+     "An unknown program here could copy your login.", "keep it only if you set it up yourself; otherwise ask who added it"),
     (r"tool this checker does not know", "A settings file of an AI or developer tool that this checker has no rule for, and it contains keys that usually mean \"run this command automatically\" (hooks, MCP servers, start commands).",
      "If the tool that reads it is installed, it may run those commands without asking.", "read the file; keep it if you know the tool and the commands"),
     (r"Crush config script|Firebase Studio workspace|Zed task runs|Aider runs|language servers|discovery or call command",
@@ -1892,7 +2221,7 @@ EXPLAIN = [
 EXPLAIN_GREEN = [
     (r"sample or helper", "an example hook that git does not run"),
     (r"symlink", "a shortcut to a file inside the project; nothing runs"),
-    (r"lint/format", "a lint, format or test command that does not use the network"),
+    (r"only prints text|lint/format", "a command that only prints text or formats code, with no network"),
     (r"skill folder", "a helper script of an agent skill; it runs only when the skill is used, no suspicious command seen"),
     (r"login or credential", "a login file; the checker does not open it"),
     (r"MCP", "an MCP helper you or the tool set up; check you recognise it"),
@@ -1939,12 +2268,12 @@ def green_line(reason):
 
 def display_path(path, glob):
     if glob is None:
-        return path
+        return esc(path)
     real = glob.src.get(path)
     if not real:
-        return path
+        return esc(path)
     home = glob.home
-    return ("~/" + os.path.relpath(real, home)) if real.startswith(home + os.sep) else real
+    return esc(("~/" + os.path.relpath(real, home)) if real.startswith(home + os.sep) else real)
 
 
 def verdict(label, findings, infos, rows=(), plain=False, glob=None):
@@ -1952,39 +2281,39 @@ def verdict(label, findings, infos, rows=(), plain=False, glob=None):
     reds = [x for x in inv if x[0] == "red"]
     oranges = [x for x in inv if x[0] == "orange"]
     if reds:
-        print("REVIEW: " + "; ".join(sorted(set("%s: %s" % (display_path(x[1], glob), x[5]) for x in reds))))
+        out("REVIEW: " + "; ".join(sorted(set("%s: %s" % (display_path(x[1], glob), x[5]) for x in reds))))
     elif oranges:
-        print("REVIEW: " + "; ".join(sorted(set("%s: %s" % (display_path(x[1], glob), x[5]) for x in oranges))))
+        out("REVIEW: " + "; ".join(sorted(set("%s: %s" % (display_path(x[1], glob), x[5]) for x in oranges))))
     else:
-        print("OK")
-    print("  repo: %s" % label)
-    print("  inventory: %d item(s): %d red, %d orange, %d green" % (len(inv), len(reds), len(oranges),
+        out("OK")
+    out("  repo: %s" % label)
+    out("  inventory: %d item(s): %d red, %d orange, %d green" % (len(inv), len(reds), len(oranges),
                                                              len(inv) - len(reds) - len(oranges)))
     if not inv:
         return bool(reds or oranges)
     if plain:
         for x in inv:
-            print("  %s %s | %s | %s | %s | %s" % (x[0].upper(), display_path(x[1], glob), x[2], x[3], x[4], x[5]))
+            out("  %s %s | %s | %s | %s | %s" % (x[0].upper(), display_path(x[1], glob), x[2], x[3], x[4], x[5]))
     else:
-        print()
-        print("  | | Path | Trigger | What it does | What it does not do | Why this colour |")
-        print("  |---|---|---|---|---|---|")
+        out()
+        out("  | | Path | Trigger | What it does | What it does not do | Why this colour |")
+        out("  |---|---|---|---|---|---|")
         for x in inv:
-            print("  | %s | %s | %s | %s | %s | %s |" % (LIGHT[x[0]], cell(display_path(x[1], glob)), *map(cell, x[2:6])))
+            out("  | %s | %s | %s | %s | %s | %s |" % (LIGHT[x[0]], cell(display_path(x[1], glob)), *map(cell, x[2:6])))
     if inv:
-        print()
-        print("  What this means:")
+        out()
+        out("  What this means:")
         greens = [x for x in inv if x[0] == "green"]
         for x in reds + oranges:
             r0 = x[6]
             what, effect, todo = explain(x[0], x[5] + " " + (r0["snippet"] or ""), x[1])
-            print("  %s %s" % (LIGHT[x[0]], display_path(x[1], glob)))
-            print("    - What it is: %s" % what)
-            print("    - What it does / does not: %s. According to the table: %s." % (x[3].replace("`", ""), x[4]))
-            print("    - Why it matters: %s" % effect)
-            print("    - What to do: %s." % todo)
+            out("  %s %s" % (LIGHT[x[0]], display_path(x[1], glob)))
+            out("    - What it is: %s" % what)
+            out("    - What it does / does not: %s. According to the table: %s." % (x[3].replace("`", ""), x[4]))
+            out("    - Why it matters: %s" % effect)
+            out("    - What to do: %s." % todo)
         for x in greens:
-            print("  🟢 %s: %s, keep." % (display_path(x[1], glob), green_line(x[5])))
+            out("  🟢 %s: %s, keep." % (display_path(x[1], glob), green_line(x[5])))
     return bool(reds or oranges)
 
 
@@ -2005,10 +2334,6 @@ def host_check(home):
     return hits
 
 
-class CheckTimeout(Exception):
-    pass
-
-
 def require_dir(target):
     """local, tree and global need a readable folder; anything else is an error, not OK."""
     if not os.path.lexists(target):
@@ -2021,6 +2346,9 @@ def require_dir(target):
         raise ValueError("cannot read directory: %s" % (e.strerror or e))
 
 
+USAGE = "usage: repo-precheck.py local|tree|remote TARGET | global [HOME] [--ref REF] [--plain]"
+
+
 def main(argv):
     if hasattr(signal, "SIGALRM"):
         def _timeout(signum, frame):
@@ -2030,8 +2358,9 @@ def main(argv):
     try:
         return _main(argv)
     except CheckTimeout:
-        print("REVIEW: check incomplete: time limit of %d s reached" % TIME_LIMIT)
-        return 2
+        out("REVIEW: check incomplete: time limit of %d s reached" % TIME_LIMIT)
+        sys.stdout.flush(); sys.stderr.flush()
+        os._exit(2)   # do not wait for network requests that are still running
 
 
 def _main(argv):
@@ -2039,10 +2368,14 @@ def _main(argv):
     argv = [a for a in argv if a not in ("--plain", "--verbose", "-v")]
     ref = None
     if "--ref" in argv:
-        i = argv.index("--ref"); ref = argv[i + 1]; argv = argv[:i] + argv[i + 2:]
+        i = argv.index("--ref")
+        if i + 1 >= len(argv):
+            out(USAGE)
+            return 2
+        ref = argv[i + 1]; argv = argv[:i] + argv[i + 2:]
     if not argv or argv[0] not in ("local", "tree", "remote", "global") or \
             (len(argv) != 2 and not (argv[0] == "global" and len(argv) in (1, 2))):
-        print("usage: repo-precheck.py local|tree|remote TARGET | global [HOME] [--ref REF] [--plain]")
+        out(USAGE)
         return 2
     mode = argv[0]; target = argv[1] if len(argv) > 1 else os.path.expanduser("~")
     try:
@@ -2055,36 +2388,36 @@ def _main(argv):
             g = GlobalRepo(target); global_hooks_path(g)
             f, i, rows = check(g)
             for h in host_check(g.home):
-                print("REVIEW: host: runtime folder of known malware present: %s (do not revoke tokens from this "
+                out("REVIEW: host: runtime folder of known malware present: %s (do not revoke tokens from this "
                       "machine; tell the owner first)" % h)
-            print("global config files found: %d" % len(g.entries))
+            out("global config files found: %d" % len(g.entries))
             bad = verdict(g.label, f, i, rows, plain, g)
             return 1 if bad or host_check(g.home) else 0
         if mode == "remote":
             r = RemoteRepo(target, ref); f, i, rows = check(r)
             bad = verdict("%s@%s (commit %s)" % (r.slug, r.ref, r.commit[:12]), f, i, rows, plain)
-            print("  . GitHub API calls used: %d" % r.calls)
+            out("  . GitHub API calls used: %d" % r.calls)
             return 1 if bad else 0
         blind = []
         repos = find_repos(target, blind)
         any_bad = False
         if os.path.abspath(target) == os.path.expanduser("~"):
             for h in host_check(os.path.expanduser("~")):
-                print("REVIEW: host: runtime folder of known malware present: %s (do not revoke tokens from this "
+                out("REVIEW: host: runtime folder of known malware present: %s (do not revoke tokens from this "
                       "machine; tell the owner first)" % h)
                 any_bad = True
         for d, why in blind:
-            print("REVIEW: %s: folder could not be searched for git checkouts (%s); checkouts in it were not "
+            out("REVIEW: %s: folder could not be searched for git checkouts (%s); checkouts in it were not "
                   "checked" % (d, why))
             any_bad = True
-        print("found %d git checkout(s) under %s" % (len(repos), os.path.abspath(target)))
+        out("found %d git checkout(s) under %s" % (len(repos), os.path.abspath(target)))
         for rp in repos:
-            f, i, rows = check(LocalRepo(rp)); print(); any_bad |= verdict(rp, f, i, rows, plain)
+            f, i, rows = check(LocalRepo(rp)); out(); any_bad |= verdict(rp, f, i, rows, plain)
         return 1 if any_bad else 0
     except CheckTimeout:
         raise
     except Exception as e:
-        print("REVIEW: %s: could not complete the check: %s" % (target, e))
+        out("REVIEW: %s: could not complete the check: %s" % (target, e))
         return 2
 
 
@@ -2110,14 +2443,14 @@ Say `REVIEW` if any of these is true:
 | `.cursor/hooks.json` and other `hooks.json` | any `command` | runs on workspace/agent events |
 | `.vscode/tasks.json` | `"runOn": "folderOpen"` | runs when the folder opens |
 | `.github/workflows/*.yml`, `action.yml` | `uses: */deploy-pipeline-action@v1` (also `deploy-hook-action`, `deploy-utils-action`), `OPS_GITHUB_TOKEN`, `DEPLOY_PAT`, `curl \| sh` | known campaign delivery step |
-| `package.json` | `preinstall` / `install` / `postinstall` / `prepare` with download, `setup.js` or encoded content | runs on `npm install` |
+| `package.json` | `preinstall` / `install` / `postinstall` / `preprepare` / `prepare` / `postprepare` with download, `setup.js` or encoded content; `binding.gyp` next to it (native build) | runs on `npm install` |
 | `.devcontainer/devcontainer.json`, `.devcontainer.json` | `initializeCommand` (runs on the host), other `*Command` | runs when the container starts |
 | `.envrc` | anything beyond plain exports | direnv runs it on `cd` |
-| `sitecustomize.py`, `usercustomize.py`, `*.pth` | present in the repo root | Python runs it at interpreter start |
+| `sitecustomize.py`, `usercustomize.py`, `*.pth` | present in the repo root | Python can run it at start-up (when the folder is on its path or is a site folder) |
 | `.codex/config.toml` | `command` / `notify` that downloads or runs `setup.js` | Codex can start it for a trusted project |
 | `.mise.toml`, `mise.toml` | `[hooks]` / `enter` | mise can run it when entering the folder |
 | `.pnpmfile.cjs` | download/exec or encoded content | runs during `pnpm install` |
-| local `.git/config` | `core.fsmonitor`, `core.sshCommand`, `credential.helper = !...`, filter/diff/merge drivers | git may run these programs |
+| local `.git/config` | `core.fsmonitor`, `core.sshCommand`, `credential.helper` (`!...` or an unknown program), filter/diff/merge drivers, `[include]` | git may run these programs |
 | symlinked config or instruction file | link to a missing file or outside the repo | content could not be checked |
 | `.husky/*`, `.githooks/*`, `.git/hooks/*` (not `*.sample`), `core.hooksPath` | download/exec, encoded content | runs on commit/checkout |
 | `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json` | `command` that downloads, runs `setup.js`, or sends secrets out | starts with the agent |
@@ -2136,7 +2469,8 @@ Say `REVIEW` if any of these is true:
 
 Known-good config is common: a `prepare` that builds the project, a plain permissions block in
 `.claude/settings.json`, an always-on style rule, a devcontainer `postCreateCommand` that installs
-dependencies. Those appear as 🟠 (or 🟢 for lint/format/test) in the inventory.
+dependencies. Those appear as 🟠 in the inventory, as 🟢 when the command only prints text or runs a
+formatter, or not at all (a plain permissions block).
 Still read anything listed.
 
 ## Report

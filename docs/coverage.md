@@ -61,11 +61,13 @@ git hooks and git config, Python startup files, the known malware loader paths, 
   `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `postCreateCommand`, `postStartCommand`,
   `postAttachCommand`, `initializeCommand`, `preinstall`, `postinstall`, `mcpServers`, `mcp_servers`,
   `context_servers`), a TOML `[hooks]` / `[mcp_servers]` section, or, in dot-folders only, a `command`,
-  `cmd`, `exec` or `run` value that looks like a command line.
+  `cmd`, `exec` or `run` value that looks like a command line. JSON files (and TOML files on Python
+  3.11+) are also parsed, so escaped or quoted key names and one-line files count too.
 - **Instruction files**: Markdown in a dot-folder under `rules`, `steering`, `instructions`, `prompts`,
   `agents`, `commands`, `guidelines`, `workflows`, `chatmodes` or `memories`, and files named
   `*.instructions.md`, `*.prompt.md`, `*.chatmode.md` or `*.agent.md`, get the instruction checks.
-- **Not flagged on purpose**: dependency folders, lockfiles, `tsconfig*.json`, pre-commit and lefthook
+- **Not flagged on purpose**: dependency folders, lockfiles (`package-lock.json`, `pnpm-lock.yaml`,
+  `*.lock.json`, `*-lock.yaml`, ...; other names that merely contain "lock" are checked), `tsconfig*.json`, pre-commit and lefthook
   configs, and the dot-folders of CI systems and editors (`.github`, `.gitlab`, `.circleci`, `.idea`,
   `.vscode`, `.husky`, `.yarn`, `.storybook`, ...). Ordinary CI workflows keep their existing checks.
 - A file that is the target of a symlink in the repo is checked through the link, not again here.
@@ -77,17 +79,21 @@ git hooks and git config, Python startup files, the known malware loader paths, 
 
 ## Not read on purpose
 
-Login and credential files are never opened, in any mode: files named `.claude.json`,
-`.credentials.json`, `auth.json`, `oauth_creds.json`, `secrets.json`, `.netrc` / `_netrc`,
-`.git-credentials`, `.pypirc`, `.npmrc`, `credentials` / `credentials.json` / `.toml` / `.yaml`,
-`.config/gh/hosts.yml`, `.docker/config.json` and `.copilot/config.json`. They appear in the inventory as
-🟢 "login or credential file: not opened on purpose".
+Login and credential files are not opened, in any mode, also not through a file or folder symlink
+(or a git `core.hooksPath`) that leads to one: files named `.claude.json`, `.credentials.json`,
+`auth.json`, `oauth_creds.json`, `secrets.json`, `.netrc` / `_netrc`, `.git-credentials`, `.pypirc`,
+`.npmrc`, `credentials` / `credentials.json` / `.toml` / `.yaml`, `.config/gh/hosts.yml`,
+`.docker/config.json`, `.copilot/config.json` and `.gemini/google_accounts.json`. In `remote` mode they
+are not downloaded. They appear in the inventory as 🟢 "login or credential file: not opened on
+purpose". A file with such a name in a hook or settings location (for example `.github/hooks/auth.json`)
+and a symlink to a login file are 🟠, because their content was not checked.
 
 ## Folders that cannot be read
 
 A folder that cannot be listed (usually no read permission) is 🟠 `folder could not be read` with its
 path, in local, tree and global mode, also for watched folders such as `.claude/hooks` (an unreadable
-watched *file* is 🟠 as well). In `tree` mode a folder that could not be searched for git checkouts is
+watched *file* is 🟠 as well, and so is a file in a folder that can be listed but not entered, a
+broken symlink or a FIFO in a watched place, also in `global` mode). In `tree` mode a folder that could not be searched for git checkouts is
 reported as `REVIEW: <folder>: folder could not be searched for git checkouts ...`.
 
 ## Known gaps
@@ -95,5 +101,6 @@ reported as `REVIEW: <folder>: folder could not be searched for git checkouts ..
 - Locations marked *(unverified)* may be wrong or incomplete.
 - Settings kept in editor extension storage (Roo Code, Cline in VS Code) are not read.
 - `COPILOT_HOME`, `XDG_CONFIG_HOME` and other relocation variables are not followed in `global` mode.
+- The README's "Known limitations" section lists the limits of the checker as a whole.
 - Hosted tools (Copilot cloud agent, Firebase Studio) run in the vendor's environment; the checker
   reports their config files, but what they run there does not touch your machine.

@@ -1,14 +1,14 @@
 # repo-precheck
 
-repo-precheck is a small read-only checker. It lists everything in a repository (or in your
-user-level tool settings) that can run on its own or act as a hook: AI agent hooks and configs,
+repo-precheck is a small read-only checker. It lists what in a repository (or in your
+user-level tool settings) is known to run on its own or act as a hook: AI agent hooks and configs,
 always-on editor rules, folder-open tasks, install scripts, git hooks, MCP servers, direnv, mise,
 Python startup files and symlinks. You get a traffic-light inventory, a plain-language explanation
 of each finding, and one verdict, `OK` or `REVIEW`.
 
 It's built for supply-chain attacks on AI coding setups. In those, a cloned or opened
 repository carries agent or editor configuration that runs a command on your machine. Cloning alone
-runs nothing. Opening the folder in an editor or an AI coding agent can.
+normally runs nothing from the repository. Opening the folder in an editor or an AI coding agent can.
 
 > **Early version.** An independent review found ways a malicious repo can get past some checks,
 > so an `OK` result is not a guarantee. Fixes are coming in v1.1.0. Until then, treat `OK` as
@@ -92,7 +92,11 @@ gaps.
 
 A few cases are handled differently:
 
-- Login and credential files are never opened. They show up as 🟢 "login or credential file: not opened on purpose".
+- Login and credential files are not opened, also not through a symlink. A plain one shows up as
+  🟢 "login or credential file: not opened on purpose". One in a hook or settings location, or a
+  symlink to one, is 🟠, because its content was not checked.
+- A file that can't be read, or that is not a normal file, is 🟠 "file could not be checked".
+- A watched JSON settings file that isn't valid JSON is 🟠 "could not be parsed as JSON".
 - A folder that can't be read is 🟠 "folder could not be read". In `tree` mode, a folder that can't be searched for checkouts prints `REVIEW` and exit code 1.
 - A config of an unknown tool over 512 KB is 🟠 "too large to check".
 - A target that doesn't exist, isn't a folder or can't be read gives `REVIEW` with
@@ -104,7 +108,7 @@ The full list is in the manual checklist in [SKILL.md](SKILL.md).
 
 | Color | Level | Meaning |
 |---|---|---|
-| 🟢 | safe / nothing to do | declared but harmless or inert, for example a `.sample` hook, a symlink inside the repository, a lint/format/test command |
+| 🟢 | safe / nothing to do | declared but harmless or inert, for example a `.sample` hook, a symlink inside the repository, a command that only prints text or runs a formatter |
 | 🟠 | warning / potential danger | runs automatically but looks legitimate (a normal build `postinstall`, a SessionStart hook running a repo script), or the content is unclear, hidden or could not be read |
 | 🔴 | danger | downloads and runs code (`curl \| sh`), obfuscated code, sends secrets out, a symlink pointing outside the repository, or a file or string known to be malicious |
 
@@ -162,6 +166,45 @@ there.
 | `docs/coverage.md` | which AI coding tools and paths are checked, with sources |
 | `docs/RELEASE.md` | release and tag plan, SHA-256 |
 | `docs/how-it-works.svg`, `.png` | diagram |
+
+## Known limitations
+
+repo-precheck is a heuristic. It reads files and matches known file locations, keys and command
+patterns. It doesn't run the tools it knows about, so it can't see everything they would do.
+
+- **It only knows what is listed.** It checks the paths in [docs/coverage.md](docs/coverage.md) plus
+  a generic fallback for config files in dot-folders and agent-named top-level files. A tool, path or
+  trick it doesn't know can be missed, and then the result is `OK`. `OK` means no known trap was found.
+- **Commands are judged by their text.** Shell scripts are not parsed or followed. A command that calls
+  another script, or splits, encodes or hides a download, can come out as warning (🟠) instead of
+  danger (🔴). Only commands that just print text or run a formatter (`echo`, `printf`, `true`,
+  `ruff`, `black`, `tsc`) are safe (🟢). Package scripts such as `npm test` and test runners run
+  project code, so they stay warnings.
+- **Known indicators are a fixed list.** The malicious file hashes and strings come from published
+  reports (see [Sources](#sources)). New variants with other names or contents are not recognized by
+  those rules.
+- **Login files are not opened.** That keeps your secrets out of the output, but a hook hidden in such
+  a file is not seen. A file with a login-file name in a hook or settings location, or a symlink to a
+  login file, is a warning (🟠). Hard links to login files can't be detected.
+- **Size and time limits.** Only the first 2 MB of a file are read. Larger watched files are reported
+  as too large (danger, or warning for Markdown). The run stops after 120 seconds
+  (`REPO_PRECHECK_TIMEOUT`) with `REVIEW` and exit code 2. The time limit needs `SIGALRM`, so it
+  doesn't apply on Windows.
+- **Skipped folders.** Dependency folders (`node_modules`, `vendor`, `.venv`, ...) are skipped. `tree`
+  mode doesn't look for checkouts inside `node_modules`, `.cache` and `.npm`. In `local` mode the git
+  metadata of nested checkouts is not checked (use `tree` for that), and submodules are not checked.
+- **git config.** Only the repository's `.git/config` and, in `global` mode, `~/.gitconfig` and
+  `~/.config/git/config` are read. Files pulled in with `[include]` are not followed (that is a
+  warning in a repository), and the system-wide git config is not read.
+- **Settings stored elsewhere.** `global` mode doesn't follow `COPILOT_HOME`, `XDG_CONFIG_HOME` or other
+  variables that move config folders, and it doesn't read Roo Code or Cline settings kept in VS Code's
+  extension storage.
+- **TOML.** On Python 3.11 and newer, TOML files are parsed. On 3.9 and 3.10 they are checked with line
+  patterns only, so unusual TOML spellings can be missed.
+- **Output.** Values that look like tokens or passwords are masked, but masking is best effort. Read
+  the output before you share it.
+- **Tested on Linux.** The checker is tested on Linux with Python 3. macOS and Windows should work but
+  are not tested.
 
 ## Sources
 
