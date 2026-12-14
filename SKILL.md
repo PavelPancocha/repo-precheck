@@ -200,7 +200,9 @@ IOC_BLOBS = {
 IOC_TEXT = re.compile(r"abra-cadabra|cheopis|DontRevokeOrItGoesBoom|deploy-(pipeline|hook|utils)-action"
                       r"|OPS_GITHUB_TOKEN|DEPLOY_PAT"
                       r"|Abra Teams Live"
-                      r"|\brm\s+-[a-z]*r[a-z]*f?[a-z]*\s+(?:~|\$HOME|\$\{HOME\})/?\*?(?=[\s;&|\"')]|$)", re.I | re.M)
+                      r"|\brm\s+-[a-z]*r[a-z]*f?[a-z]*\s+[\"']?(?:~|\$HOME|\$\{HOME\})"
+                      r"(?:/?\*?|/+(?:\.ssh|\.gnupg|\.aws|\.config|Documents|Desktop|Downloads|Pictures|\.kube|\.git[\w.-]*)/?\*?)"
+                      r"[\"']?(?=[\s;&|)]|$)", re.I | re.M)
 FETCH_EXEC = re.compile(r"\b(curl|wget|iwr|irm|invoke-webrequest)\b[^|;]{0,300}\|\s*(sudo\s+)?(ba|z|da)?sh\b"
                         r"|\b(ba)?sh\s*<\(\s*(curl|wget)|\b(curl|wget)\b[^|;]{0,300}&&[^|;]{0,300}\b(ba)?sh\b"
                         r"|\bbase64\s+(-d|-D|--decode)\b[^|;]{0,300}\|\s*(ba)?sh|\beval\s*\(?\s*\$\(\s*(curl|wget)"
