@@ -28,7 +28,7 @@ The URL is pinned to the tag `v1.0.0`, not to a branch, so the downloaded file d
 ## SHA-256 of repo-precheck.py
 
 ```
-4618d5ac0dee529a563aa2dbd6cf1c88ddb343747ec44cb3d4220c00333314df
+883a474933e7aeffb4e39a516addced9663d69c09c12b12d2ea0a20e505eb8ec
 ```
 
 If the file changes before tagging, update this value.

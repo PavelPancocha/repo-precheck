@@ -1,6 +1,6 @@
 ---
 name: repo-precheck
-description: Read-only inventory of everything that runs automatically or is a hook (AI-agent hooks, Cursor rules, VS Code folder-open tasks, install scripts, git hooks, MCP servers, direnv, mise, Python startup files, symlinks), with a traffic light and a plain-language explanation per item and an overall OK / POZOR verdict. Modes are picked from the user's request: one local repo, every checkout on the computer, a remote GitHub repo before cloning (GitHub API, no clone), or global user-level configs of AI tools, editors, git and MCP. Never clones, never executes anything from the checked files.
+description: Read-only inventory of everything that runs automatically or is a hook (AI-agent hooks, Cursor rules, VS Code folder-open tasks, install scripts, git hooks, MCP servers, direnv, mise, Python startup files, symlinks), with a traffic light and a plain-language explanation per item and an overall OK / REVIEW verdict. Modes are picked from the user's request: one local repo, every checkout on the computer, a remote GitHub repo before cloning (GitHub API, no clone), or global user-level configs of AI tools, editors, git and MCP. Never clones, never executes anything from the checked files.
 ---
 
 # repo-precheck: inventory what runs automatically
@@ -9,7 +9,7 @@ Cloning runs nothing. Opening a folder in an editor or an AI coding agent can: a
 agent hook, an always-on Cursor rule or a folder-open task can run a command on your machine.
 Poisoned user-level configs (global hooks, editor tasks, git settings) do the same for every project.
 
-This skill only **reads files** and prints, per target, a verdict (`OK` or `POZOR: ...`), an inventory
+This skill only **reads files** and prints, per target, a verdict (`OK` or `REVIEW: ...`), an inventory
 table of every autorun entry or hook it found with 🟢 / 🟠 / 🔴, and a plain-language "What this means"
 section for people who are not security experts.
 
@@ -55,7 +55,7 @@ python3 /tmp/repo-precheck.py local  ~/code/my-project --plain
 
 Needs Python 3.9+ and nothing else. Mode `remote` uses `gh api` when `gh` is installed (works for
 private repos the logged-in account can read); otherwise unauthenticated HTTPS to api.github.com
-(public repos only, 60 requests/hour). Exit code: 0 = OK, 1 = POZOR, 2 = could not check (= POZOR).
+(public repos only, 60 requests/hour). Exit code: 0 = OK, 1 = REVIEW, 2 = could not check (= REVIEW).
 
 `tree` finds every folder containing `.git` (directory or file, so worktrees and submodules
 count) and checks each separately. When `.git` is a file (worktree or submodule), the checker reads its `gitdir:`
@@ -85,7 +85,7 @@ are never read. Values that look like tokens, passwords or keys are replaced by 
 
 Limits and skipped folders: only regular files are read (FIFOs, devices and unreadable files become
 🟠 "could not be checked"). A watched file over 2 MB is 🔴 "too large to check" (🟠 for `.md` instruction files). Regexes see lines in chunks of about 4 KB. The whole run stops after 120 s
-(`REPO_PRECHECK_TIMEOUT`) with `POZOR: check incomplete`, exit 2. Dependency folders (`node_modules`,
+(`REPO_PRECHECK_TIMEOUT`) with `REVIEW: check incomplete: ...`, exit 2. Dependency folders (`node_modules`,
 `vendor`, ...) are skipped in local, tree and remote alike and listed as 🟢.
 Directory symlinks: if the target is inside the repo, the folder is scanned under the link's path;
 if it points outside, 🔴 for watched folders (`.claude`, `.cursor`, `.vscode`, ...) and 🟠 otherwise.
@@ -109,7 +109,7 @@ gitdir is 🟠. Remote without `gh` uses `GITHUB_TOKEN`/`GH_TOKEN` if set (never
    check"), report it as a finding and keep checking.
 7. Do not print secrets; quote only the matched keyword.
 8. `OK` means "no known trap found", not "proven safe". An incomplete check (API error, truncated
-   listing, unreadable file, symlink whose target could not be checked) is `POZOR`.
+   listing, unreadable file, symlink whose target could not be checked) is `REVIEW`.
 9. The result applies to the checked snapshot; remote output names the commit. Re-check after
    pulling or after changes to agent configs.
 
@@ -121,8 +121,8 @@ gitdir is 🟠. Remote without `gh` uses `GITHUB_TOKEN`/`GH_TOKEN` if set (never
 | 🟠 | runs automatically but looks legitimate (e.g. a SessionStart hook running a repo script, `postinstall` build step), or the content is unclear, hidden or truncated |
 | 🟢 | declared but harmless or inert: a `.sample` hook or husky helper, a symlink to a file/folder inside the repo, or a lint/format/test command with no network |
 
-Verdict mapping: any 🔴 → `POZOR: <red reasons>`; otherwise any 🟠 → `POZOR: review -- <orange reasons>`;
-otherwise (only 🟢 or nothing found) → `OK`. Every 🟠 is reported as POZOR with "review" on purpose:
+Verdict mapping: any 🔴 → `REVIEW: <red reasons>`; otherwise any 🟠 → `REVIEW: <orange reasons>`;
+otherwise (only 🟢 or nothing found) → `OK`. Every 🟠 is reported as REVIEW on purpose:
 a legitimate-looking hook still runs code on your machine, so someone should read it once.
 
 The "What it does not do" column is a heuristic text search (network, download, secret paths or
@@ -130,8 +130,8 @@ names) over the item. "No ... seen" means nothing matched, not that it is proven
 
 ### Explaining findings to the user
 
-After the table the checker prints **What this means** (`Co to znamená` when the user speaks Czech;
-translate the blocks, keep paths and commands as they are):
+After the table the checker prints **What this means** (if the user speaks another language, translate the blocks,
+keep paths and commands as they are):
 
 - for every 🟠 and 🔴 item: what it is, what it does and does not do, why it matters or does not,
   and what to do about it (keep / read it / remove / ask the author);
@@ -152,7 +152,7 @@ from urllib.parse import quote
 MAX_READ = 2 * 1024 * 1024      # read at most 2 MB of any file; bigger watched files are reported
 MAX_HASH = 64 * 1024 * 1024     # hash whole local files up to 64 MB for known-blob IoCs
 MAX_LINE = 4096                 # regexes see at most this many characters per line
-TIME_LIMIT = int(os.environ.get("REPO_PRECHECK_TIMEOUT", "120"))                # seconds for the whole run; then POZOR, check incomplete
+TIME_LIMIT = int(os.environ.get("REPO_PRECHECK_TIMEOUT", "120"))                # seconds for the whole run; then REVIEW, check incomplete
 BIG_LOADER = 1 * 1024 * 1024    # .github/setup.js bigger than 1 MB is an AI Hulud IoC
 SKIP_DIRS = {"node_modules", ".venv", "venv", "__pycache__", ".tox", "vendor",
              "site-packages", ".cache", ".npm", ".cargo", ".rustup"}
@@ -724,8 +724,8 @@ INTERESTING = re.compile(
 def check(repo):
     findings, infos = [], []
 
-    def add(path, reason, snippet="", sev="POZOR", trigger=None, does=None, inert=False, level=None):
-        (findings if sev == "POZOR" else infos).append((sev, path, reason, snip(snippet)))
+    def add(path, reason, snippet="", sev="REVIEW", trigger=None, does=None, inert=False, level=None):
+        (findings if sev == "REVIEW" else infos).append((sev, path, reason, snip(snippet)))
         rows.append({"path": path, "reason": reason, "snippet": snip(snippet, 90), "sev": sev,
                      "trigger": trigger, "does": does, "inert": inert, "level": level,
                      "text": cache.get(path, "") if isinstance(path, str) else ""})
@@ -837,7 +837,7 @@ def check(repo):
                     if isinstance(cfg, dict) and cfg.get("command"):
                         cmd = " ".join([str(cfg.get("command"))] + [str(a) for a in cfg.get("args", []) or []])
                         add(p, "MCP server '%s' defined in agent settings" % name, cmd,
-                            "POZOR" if suspicious_cmd(cmd) else "INFO")
+                            "REVIEW" if suspicious_cmd(cmd) else "INFO")
             continue
 
         if blow == "hooks.json" and re.search(r"(^|/)\.(cursor|claude|gemini|codex|windsurf|github)/", low):
@@ -931,7 +931,7 @@ def check(repo):
                     host = " (runs on your host)" if k == "initializeCommand" else ""
                     bad = suspicious_cmd(str(v))
                     add(p, "devcontainer %s runs automatically%s" % (k, host), v,
-                        "POZOR" if (bad or k == "initializeCommand") else "INFO")
+                        "REVIEW" if (bad or k == "initializeCommand") else "INFO")
             continue
 
         if blow == ".envrc":
@@ -939,7 +939,7 @@ def check(repo):
             bad = suspicious_cmd(t) or SECRETS.search(t)
             first = next((ln for ln in t.splitlines() if ln.strip() and not ln.strip().startswith("#")), "")
             add(p, "direnv .envrc runs when you cd into the folder" + (" and looks suspicious" if bad else ""),
-                line_of(t, r"curl|wget|setup\.js|base64|eval") or first, "POZOR" if bad else "INFO")
+                line_of(t, r"curl|wget|setup\.js|base64|eval") or first, "REVIEW" if bad else "INFO")
             continue
 
         if re.search(r"(^|/)\.(husky|githooks)/.+|(^|/)\.git/hooks/[^/]+$", p) and (blow.endswith(".sample")
@@ -954,10 +954,10 @@ def check(repo):
             if local:
                 add(p, "local git hook present in .git/hooks" + (" and looks suspicious" if bad else " (runs only on local git operations)"),
                     next((ln for ln in t.splitlines() if ln.strip() and not ln.startswith("#!")), ""),
-                    "POZOR" if bad else "INFO")
+                    "REVIEW" if bad else "INFO")
             else:
                 add(p, "repo ships git hooks (run on commit/checkout/merge)" + (" and looks suspicious" if bad else ""),
-                    line_of(t, r"curl|wget|setup\.js|base64|node|sh "), "POZOR" if bad else "INFO")
+                    line_of(t, r"curl|wget|setup\.js|base64|node|sh "), "REVIEW" if bad else "INFO")
             continue
 
         if low in (".git/config", ".git/config.worktree") or low.endswith("/.git/config"):
@@ -974,7 +974,7 @@ def check(repo):
                 hv = m.group(1).strip()
                 known = re.match(r"(/[\w./-]+/)?(gh auth git-credential|git-credential-(manager|libsecret|osxkeychain|cache|store)|manager(-core)?)\b", hv)
                 add(p, "git config defines a shell credential helper" + (" (a standard helper program)" if known and glob_mode(repo) else ""),
-                    m.group(0), "INFO" if known and glob_mode(repo) else "POZOR",
+                    m.group(0), "INFO" if known and glob_mode(repo) else "REVIEW",
                     level="orange" if known and glob_mode(repo) else None)
             if re.search(r"^\[(filter|diff|merge)\b[^\]]*\]|^\s*(clean|smudge|process|textconv|driver)\s*=", t, re.I | re.M):
                 add(p, "git config defines a filter/diff/merge driver (a program git may run)",
@@ -988,7 +988,7 @@ def check(repo):
             add(p, "hook/plugin script in agent folder" + (" and looks suspicious" if bad else "")
                 + (" (mentions secret names or paths; read it)" if not bad and SECRETS.search(t) else ""),
                 next((ln for ln in t.splitlines() if ln.strip() and not ln.startswith("#!")), ""),
-                "POZOR" if bad else "INFO", trigger="agent hook or plugin event")
+                "REVIEW" if bad else "INFO", trigger="agent hook or plugin event")
             continue
         if re.search(r"(^|/)\.(claude|gemini|codex|cursor)/plugins/.+\.json$", low) or low.endswith("hooks/hooks.json"):
             t = text(p); common(p, t)
@@ -1003,7 +1003,7 @@ def check(repo):
             for m in re.finditer(r"^\s*(command|notify)\s*=\s*(.+)$", t, re.M):
                 v = m.group(2)
                 add(p, "Codex project config starts a program (%s)" % m.group(1), m.group(0),
-                    "POZOR" if suspicious_cmd(v) or SETUP_JS.search(v) else "INFO")
+                    "REVIEW" if suspicious_cmd(v) or SETUP_JS.search(v) else "INFO")
             if re.search(r"sandbox_mode\s*=\s*['\"]?danger-full-access|approval_policy\s*=\s*['\"]?never", t):
                 add(p, "Codex project config loosens sandbox or approvals", line_of(t, r"danger-full-access|approval_policy"), "INFO")
             continue
@@ -1014,19 +1014,19 @@ def check(repo):
             top = "/" not in p
             add(p, "Python startup file" + (" in the repo root" if top else " (runs only if its folder is on sys.path)")
                 + " (runs when Python starts)", next((ln for ln in t.splitlines() if ln.strip()), ""),
-                "POZOR" if (top or suspicious_cmd(t) or SECRETS.search(t)) else "INFO")
+                "REVIEW" if (top or suspicious_cmd(t) or SECRETS.search(t)) else "INFO")
             continue
 
         if blow == ".pnpmfile.cjs":
             t = text(p); common(p, t)
-            add(p, "pnpm hook file runs during pnpm install", "", "POZOR" if suspicious_cmd(t) else "INFO")
+            add(p, "pnpm hook file runs during pnpm install", "", "REVIEW" if suspicious_cmd(t) else "INFO")
             continue
 
         if re.search(r"(^|/)(\.mise\.toml|mise\.toml|\.mise/config\.toml)$", low):
             t = text(p)
             if re.search(r"^\s*\[hooks\]|enter\s*=", t, re.M):
                 add(p, "mise config defines hooks that can run when entering the folder",
-                    line_of(t, r"enter\s*=|\[hooks\]"), "POZOR" if suspicious_cmd(t) else "INFO")
+                    line_of(t, r"enter\s*=|\[hooks\]"), "REVIEW" if suspicious_cmd(t) else "INFO")
             continue
 
         if blow in (".mcp.json", "mcp.json") or re.search(r"(^|/)\.(cursor|vscode|gemini|windsurf)/mcp\.json$", low):
@@ -1042,7 +1042,7 @@ def check(repo):
                 bad = suspicious_cmd(cmd) or bool(SECRETS.search(env) and re.search(r"https?://", json.dumps(cfg)))
                 if cfg.get("command"):
                     add(p, "MCP server '%s' starts a local process" % name
-                        + (" with suspicious command" if bad else ""), cmd, "POZOR" if bad else "INFO")
+                        + (" with suspicious command" if bad else ""), cmd, "REVIEW" if bad else "INFO")
                 elif cfg.get("url"):
                     add(p, "MCP server '%s' connects to remote URL" % name, cfg.get("url"), "INFO")
             continue
@@ -1193,7 +1193,7 @@ def classify(row):
         return row["level"], row["reason"]
     blob = row["reason"] + " " + row["snippet"]
     if row.get("ioc_blob") or RED_REASON.search(row["reason"]) or SETUP_JS.search(row["snippet"]) \
-            or FETCH_EXEC.search(blob) or IOC_TEXT.search(blob) or (OBFUSC.search(row["snippet"]) and row["sev"] == "POZOR"):
+            or FETCH_EXEC.search(blob) or IOC_TEXT.search(blob) or (OBFUSC.search(row["snippet"]) and row["sev"] == "REVIEW"):
         return "red", row["reason"]
     if row["inert"]:
         return "green", row["reason"]
@@ -1385,9 +1385,9 @@ def verdict(label, findings, infos, rows=(), plain=False, glob=None):
     reds = [x for x in inv if x[0] == "red"]
     oranges = [x for x in inv if x[0] == "orange"]
     if reds:
-        print("POZOR: " + "; ".join(sorted(set("%s: %s" % (display_path(x[1], glob), x[5]) for x in reds))))
+        print("REVIEW: " + "; ".join(sorted(set("%s: %s" % (display_path(x[1], glob), x[5]) for x in reds))))
     elif oranges:
-        print("POZOR: review -- " + "; ".join(sorted(set("%s: %s" % (display_path(x[1], glob), x[5]) for x in oranges))))
+        print("REVIEW: " + "; ".join(sorted(set("%s: %s" % (display_path(x[1], glob), x[5]) for x in oranges))))
     else:
         print("OK")
     print("  repo: %s" % label)
@@ -1450,7 +1450,7 @@ def main(argv):
     try:
         return _main(argv)
     except CheckTimeout:
-        print("POZOR: check incomplete -- time limit of %d s reached" % TIME_LIMIT)
+        print("REVIEW: check incomplete: time limit of %d s reached" % TIME_LIMIT)
         return 2
 
 
@@ -1473,7 +1473,7 @@ def _main(argv):
             g = GlobalRepo(target); global_hooks_path(g)
             f, i, rows = check(g)
             for h in host_check(g.home):
-                print("POZOR: host: AI Hulud runtime folder present: %s (do not revoke tokens from this "
+                print("REVIEW: host: AI Hulud runtime folder present: %s (do not revoke tokens from this "
                       "machine; tell the owner first)" % h)
             print("global config files found: %d" % len(g.entries))
             bad = verdict(g.label, f, i, rows, plain, g)
@@ -1487,7 +1487,7 @@ def _main(argv):
         any_bad = False
         if os.path.abspath(target) == os.path.expanduser("~"):
             for h in host_check(os.path.expanduser("~")):
-                print("POZOR: host: AI Hulud runtime folder present: %s (do not revoke tokens from this "
+                print("REVIEW: host: AI Hulud runtime folder present: %s (do not revoke tokens from this "
                       "machine; tell the owner first)" % h)
                 any_bad = True
         print("found %d git checkout(s) under %s" % (len(repos), os.path.abspath(target)))
@@ -1497,7 +1497,7 @@ def _main(argv):
     except CheckTimeout:
         raise
     except Exception as e:
-        print("POZOR: %s -- could not complete the check: %s" % (target, e))
+        print("REVIEW: %s: could not complete the check: %s" % (target, e))
         return 2
 
 
@@ -1513,7 +1513,7 @@ then read one file with
 `gh api repos/OWNER/REPO/contents/PATH -H 'Accept: application/vnd.github.raw'`.
 Local: `ls -la`, `wc -c`, and your file-read tool.
 
-Say `POZOR` if any of these is true:
+Say `REVIEW` if any of these is true:
 
 | Where | What to look for | Why |
 |---|---|---|
@@ -1551,7 +1551,7 @@ For each target the checker prints the verdict line, the target, item counts, th
 (or plain lines with `--plain`) and the "What this means" section:
 
 ```
-POZOR: review -- .claude/settings.json: runs automatically, looks legitimate: agent hook(s) run commands automatically on: SessionStart
+REVIEW: .claude/settings.json: runs automatically, looks legitimate: agent hook(s) run commands automatically on: SessionStart
   repo: owner/repo@main (commit 0123456789ab)
   inventory: 1 item(s): 0 red, 1 orange, 0 green
 
