@@ -1,6 +1,6 @@
-# Release plan: v1.0.0
+# Release: v1.0.0
 
-Status: planned. The tag does not exist yet, and nothing has been published.
+Status: released as tag `v1.0.0`.
 
 ## Steps
 
@@ -15,10 +15,8 @@ Status: planned. The tag does not exist yet, and nothing has been published.
 
 ## Download command for the announcement
 
-Replace `<owner>` with the GitHub owner (probably `PavelPancocha`):
-
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/<owner>/repo-precheck/v1.0.0/repo-precheck.py && sha256sum repo-precheck.py
+curl -fsSLO https://raw.githubusercontent.com/PavelPancocha/repo-precheck/v1.0.0/repo-precheck.py && sha256sum repo-precheck.py
 ```
 
 On macOS use `shasum -a 256 repo-precheck.py` instead of `sha256sum`.
@@ -30,5 +28,3 @@ The URL is pinned to the tag `v1.0.0`, not to a branch, so the downloaded file d
 ```
 d9087f14f913f8a1e9b3fd4f6a07ca334b534a4193aca78d059e6b2462b5c732
 ```
-
-If the file changes before tagging, update this value.

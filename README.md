@@ -127,10 +127,10 @@ python3 repo-precheck.py remote owner/repo
 python3 repo-precheck.py local  ~/code/my-project --plain   # plain text instead of a Markdown table
 ```
 
-Download a pinned release (replace `<owner>`):
+Download a pinned release:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/<owner>/repo-precheck/v1.0.0/repo-precheck.py
+curl -fsSLO https://raw.githubusercontent.com/PavelPancocha/repo-precheck/v1.0.0/repo-precheck.py
 ```
 
 Check the download against the SHA-256 in [docs/RELEASE.md](docs/RELEASE.md) before running it.
