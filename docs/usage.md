@@ -6,7 +6,8 @@ There are two ways to use it:
 1. **Run it yourself** in a terminal: `python3 repo-precheck.py local <folder>` (see the README).
 2. **Ask an AI agent** that can run commands on your computer to follow `SKILL.md` and run the checker.
 
-The checker only reads files. Whichever tool you use, start it from a neutral folder, not from
+The checker only reads files. The AI coding tools whose settings it checks are listed in
+[coverage.md](coverage.md). Whichever tool you use, start it from a neutral folder, not from
 inside the repository being checked, and do not open an unchecked repository in an editor first.
 
 The notes below describe what each tool can generally do. Features change often and depend on your
@@ -21,12 +22,13 @@ Only the checker itself was tested (on Linux, with Python 3).
 | Claude Code (CLI / desktop / IDE) | yes, if it is allowed to run commands | yes | yes, if it has network access |
 | Cursor (agent in the IDE or CLI) | yes, if it is allowed to run commands | yes | yes, if it has network access |
 | Grok CLI | yes, if it is allowed to run commands | yes | yes, if it has network access |
+| GitHub Copilot CLI, Gemini CLI, OpenCode, Qwen Code (terminal agents) | yes, if it is allowed to run commands | yes | yes, if it has network access |
 | Grok (web / app) | no | only if you paste or upload the files | only if the session can fetch from GitHub or run code; otherwise paste file contents |
 | Grok Bot (assistant with its own computer) | its own computer; your computer only if connected | on the computer it can access | yes, if it has network access |
 | ChatGPT desktop app | depends on the app and permissions; some versions can work with local folders | only where local access exists | yes, if it has network access |
 | ChatGPT (web) | no | only if you paste or upload the files | only if the session can browse or run code; otherwise paste file contents |
 
-## Codex, Claude Code, Cursor, Grok CLI
+## Codex, Claude Code, Cursor, Grok CLI and other terminal agents
 
 These tools can run shell commands on your machine, usually after asking for permission.
 
@@ -34,8 +36,8 @@ These tools can run shell commands on your machine, usually after asking for per
    (for example `~/tools/repo-precheck/`).
 2. Optionally make the skill available to the tool. Claude Code reads skills from
    `.claude/skills/<name>/SKILL.md` or `~/.claude/skills/<name>/SKILL.md`. Codex and Cursor read
-   `AGENTS.md` in a project; other tools have their own places for instructions. If you are not sure,
-   just tell the agent where `SKILL.md` is.
+   `AGENTS.md` in a project; Gemini CLI reads `GEMINI.md`, Qwen Code `QWEN.md`, and Copilot CLI and
+   OpenCode also read `AGENTS.md`. If you are not sure, just tell the agent where `SKILL.md` is.
 3. Ask, for example:
    - "Using repo-precheck, check `~/code/some-project`."
    - "Check all repositories in `~/code`."

@@ -470,30 +470,28 @@ class GlobalRepo:
         self.entries = []; self.notes = []; self.links = set(); self.resolved_links = {}; self.link_targets = {}
         self.src = {}
         h = self.home
-        simple = [
-            (".claude/settings.json", ".claude/settings.json"),
-            (".claude/settings.local.json", ".claude/settings.local.json"),
-            (".claude/CLAUDE.md", "CLAUDE.md"),
-            (".gemini/settings.json", ".gemini/settings.json"),
-            (".gemini/GEMINI.md", "GEMINI.md"),
-            (".cursor/mcp.json", ".cursor/mcp.json"),
-            (".cursor/hooks.json", ".cursor/hooks.json"),
-            (".codex/config.toml", ".codex/config.toml"),
-            (".codex/hooks.json", ".codex/hooks.json"),
-            (".codex/AGENTS.md", "AGENTS.md"),
-            (".codex/AGENTS.override.md", "AGENTS.override.md"),
-            (".gitconfig", ".git/config"),
-            (".config/git/config", "xdg/.git/config"),
-            (".mcp.json", ".mcp.json"),
-        ]
-        for src, virt in simple:
-            self._add(os.path.join(h, src), virt)
-        # folders: hooks, skills, plugins, cursor rules
-        for src, virt in [(".claude/hooks", ".claude/hooks"), (".claude/skills", ".claude/skills"),
-                          (".claude/plugins", ".claude/plugins"), (".gemini/hooks", ".gemini/hooks"),
-                          (".codex/hooks", ".codex/hooks"), (".codex/skills", ".codex/skills"),
-                          (".cursor/rules", ".cursor/rules"), (".agents/skills", ".agents/skills")]:
-            self._walk(os.path.join(h, src), virt)
+        self._reals = set()
+        # every row of TOOLS lists its user-level files; "dir/" entries are walked
+        for row in TOOLS:
+            for u in row["user"]:
+                src, virt = u if isinstance(u, tuple) else (u, u.rstrip("/"))
+                only = None
+                if virt == "@plugins":   # installed plugin packages: only what the plugin loader reads
+                    virt, only = src.rstrip("/"), PLUGIN_FILES
+                if src == "@vscode-user":
+                    self._editor_user()
+                elif src == "@claude-desktop":
+                    for base in (os.path.join(h, ".config", "Claude"),
+                                 os.path.join(h, "Library", "Application Support", "Claude"),
+                                 os.path.join(h, "AppData", "Roaming", "Claude")):
+                        self._add(os.path.join(base, "claude_desktop_config.json"), "claude-desktop/.mcp.json")
+                elif src.endswith("/"):
+                    self._walk(os.path.join(h, src.rstrip("/")), virt, only)
+                else:
+                    self._add(os.path.join(h, src), virt)
+
+    def _editor_user(self):
+        h = self.home
         # VS Code / Cursor / VSCodium user settings
         for app in ("Code", "Code - Insiders", "Cursor", "VSCodium"):
             for base in (os.path.join(h, ".config", app, "User"),
@@ -502,14 +500,11 @@ class GlobalRepo:
                 tag = app.replace(" ", "")
                 for fn in ("settings.json", "tasks.json", "keybindings.json"):
                     self._add(os.path.join(base, fn), "user-editor/%s/%s" % (tag, fn))
-        # Claude Desktop MCP config
-        for base in (os.path.join(h, ".config", "Claude"), os.path.join(h, "Library", "Application Support", "Claude"),
-                     os.path.join(h, "AppData", "Roaming", "Claude")):
-            self._add(os.path.join(base, "claude_desktop_config.json"), "claude-desktop/.mcp.json")
 
     def _add(self, real, virt):
-        if virt in self.src or not os.path.isfile(real):
+        if virt in self.src or real in self._reals or not os.path.isfile(real):
             return
+        self._reals.add(real)
         try:
             size = os.path.getsize(real)
         except OSError:
@@ -519,13 +514,15 @@ class GlobalRepo:
         if os.path.islink(real):
             self.links.add(virt); self.link_targets[virt] = os.readlink(real)
 
-    def _walk(self, root, virt_root):
+    def _walk(self, root, virt_root, only=None):
         if not os.path.isdir(root):
             return
         for dp, dns, fns in os.walk(root, followlinks=False):
             dns[:] = [d for d in dns if d not in ("node_modules", ".git", "cache")]
             for fn in fns:
                 real = os.path.join(dp, fn)
+                if only is not None and not only.search(os.path.relpath(real, root).replace(os.sep, "/")):
+                    continue
                 self._add(real, virt_root + "/" + os.path.relpath(real, root).replace(os.sep, "/"))
 
     def read(self, path):
@@ -564,7 +561,346 @@ def global_hooks_path(repo):
             repo._add(os.path.join(hp, fn), ".git/hooks/" + fn)
 
 
-INTERESTING = re.compile(
+
+# ---------------------------------------------------------------------------------------------
+# Tool table: one row per AI coding tool or autorun mechanism. Adding a tool = adding a row.
+#   name    : tool name used in findings
+#   paths   : (regex on the lower-cased repo-relative path, kind). The kind picks the handler in
+#             check(); when several kinds match, the earlier kind in KIND_ORDER wins.
+#   user    : files below the home folder read in "global" mode. "dir/" walks a folder;
+#             (src, virt) maps a file to the path the handlers see; "@vscode-user" and
+#             "@claude-desktop" expand to the per-OS editor and Claude Desktop folders.
+#   dirs    : config folder names; a folder symlink with this name is "watched" (red if outside).
+# Kinds with their own handler: loader, claude-settings, hooks, rules, vscode-tasks, keybindings,
+# vscode-settings, workflow, package-json, devcontainer, envrc, githook, gitconfig, agent-plugin,
+# plugin-config, codex-config, py-startup, pnpmfile, mise, mcp, instructions (hook-like file
+# formats of the first supported tools), and hooks-file, settings, autorun (generic handlers for
+# hook files, settings files with hooks / MCP servers / dangerous keys, and config scripts).
+# Sources for every row: docs/coverage.md.
+# ---------------------------------------------------------------------------------------------
+TOOLS = [
+    {"name": "AI Hulud loader paths", "dirs": [], "user": [],
+     "paths": [(r"(^|/)\.github/setup\.js$|(^|/)prep/index\.js$", "loader")]},
+    {"name": "Claude Code", "dirs": ["claude"],
+     "paths": [(r"(^|/)\.claude/settings(\.local)?\.json$", "claude-settings"),
+               (r"(^|/)\.claude/(.*/)?hooks\.json$", "hooks"),
+               (r"^(?!.*\.(md|json)$).*(^|/)\.claude/(hooks|plugins)/", "agent-plugin"),
+               (r"(^|/)\.claude/plugins/.+\.json$|hooks/hooks\.json$", "plugin-config"),
+               (r"(^|/)claude\.md$|(^|/)\.claude/.*\.md$|(^|/)claude\.local\.md$", "instructions")],
+     "user": [(".claude/settings.json", ".claude/settings.json"),
+              (".claude/settings.local.json", ".claude/settings.local.json"),
+              (".claude/CLAUDE.md", "CLAUDE.md"), (".mcp.json", ".mcp.json"),
+              ".claude/hooks/", ".claude/skills/", ".claude/plugins/", ".claude/rules/", ".claude/agents/",
+              ".claude/commands/", "@claude-desktop"]},
+    {"name": "Gemini CLI", "dirs": ["gemini"],
+     "paths": [(r"(^|/)\.gemini/settings(\.local)?\.json$", "claude-settings"),
+               (r"(^|/)\.gemini/(.*/)?hooks\.json$", "hooks"),
+               (r"^(?!.*\.(md|json)$).*(^|/)\.gemini/(hooks|plugins)/", "agent-plugin"),
+               (r"(^|/)\.gemini/plugins/.+\.json$", "plugin-config"),
+               (r"(^|/)\.gemini/mcp\.json$", "mcp"),
+               (r"(^|/)gemini\.md$|(^|/)\.gemini/commands/.+\.toml$", "instructions"),
+               (r"(^|/)gemini-extension\.json$", "settings")],
+     "user": [(".gemini/settings.json", ".gemini/settings.json"), (".gemini/GEMINI.md", "GEMINI.md"),
+              ".gemini/hooks/", ".gemini/commands/", ".gemini/extensions/"]},
+    {"name": "OpenAI Codex", "dirs": ["codex"],
+     "paths": [(r"(^|/)\.codex/(.*/)?hooks\.json$", "hooks"),
+               (r"^(?!.*\.(md|json)$).*(^|/)\.codex/(hooks|plugins)/", "agent-plugin"),
+               (r"(^|/)\.codex/plugins/.+\.json$", "plugin-config"),
+               (r"(^|/)\.codex/config\.toml$", "codex-config"),
+               (r"(^|/)agents\.md$|(^|/)agents\.override\.md$|(^|/)\.(agents|codex)/.*\.md$|(^|/)skills?/[^/]+/skill\.md$",
+                "instructions")],
+     "user": [(".codex/config.toml", ".codex/config.toml"), (".codex/hooks.json", ".codex/hooks.json"),
+              (".codex/AGENTS.md", "AGENTS.md"), (".codex/AGENTS.override.md", "AGENTS.override.md"),
+              ".codex/hooks/", ".codex/skills/", ".agents/skills/", (".agents/AGENTS.md", ".agents/AGENTS.md")]},
+    {"name": "Cursor", "dirs": ["cursor"],
+     "paths": [(r"(^|/)\.cursor/(.*/)?hooks\.json$", "hooks"),
+               (r"^(?!.*\.(md|json)$).*(^|/)\.cursor/(hooks|plugins)/", "agent-plugin"),
+               (r"(^|/)\.cursor/plugins/.+\.json$", "plugin-config"),
+               (r"(^|/)\.cursor/rules/.+\.(mdc|md)$|(^|/)\.cursorrules$", "rules"),
+               (r"(^|/)\.cursor/mcp\.json$", "mcp"),
+               (r"(^|/)\.cursor/commands/.+\.md$", "instructions")],
+     "user": [(".cursor/mcp.json", ".cursor/mcp.json"), (".cursor/hooks.json", ".cursor/hooks.json"),
+              ".cursor/rules/", ".cursor/hooks/", ".cursor/commands/"]},
+    {"name": "Windsurf / Devin Desktop", "dirs": ["windsurf", "devin", "codeium"],
+     "paths": [(r"(^|/)\.windsurf/(.*/)?hooks\.json$", "hooks"),
+               (r"(^|/)\.windsurfrules$", "rules"),
+               (r"(^|/)\.windsurf/mcp\.json$|(^|/)mcp_config(\.local)?\.json$", "mcp"),
+               (r"(^|/)\.(windsurf|devin)/(rules|workflows)/.+\.md$|(^|/)\.devin/global_rules\.md$|"
+                r"(^|/)\.codeium/windsurf/(memories|global_workflows)/.+\.md$|(^|/)\.devin/rules/.+\.md$", "instructions")],
+     "user": [".devin/rules/", (".devin/global_rules.md", ".devin/global_rules.md"),
+              (".config/devin/mcp_config.json", ".config/devin/mcp_config.json"),
+              (".codeium/windsurf/mcp_config.json", ".codeium/windsurf/mcp_config.json"),
+              (".codeium/windsurf/hooks.json", ".codeium/windsurf/hooks.json"),
+              ".codeium/windsurf/memories/", ".codeium/windsurf/global_workflows/"]},
+    {"name": "VS Code / Cursor / VSCodium editor", "dirs": ["vscode"],
+     "paths": [(r"(^|/)\.vscode/tasks\.json$|^user-editor/[^/]+/tasks\.json$", "vscode-tasks"),
+               (r"^user-editor/[^/]+/keybindings\.json$", "keybindings"),
+               (r"(^|/)\.vscode/settings\.json$|^user-editor/[^/]+/settings\.json$", "vscode-settings"),
+               (r"(^|/)\.vscode/mcp\.json$", "mcp")],
+     "user": ["@vscode-user"]},
+    {"name": "GitHub Copilot", "dirs": ["github", "copilot"],
+     "paths": [(r"(^|/)\.github/(.*/)?hooks\.json$", "hooks"),
+               (r"(^|/)\.github/hooks/[^/]+\.json$|(^|/)\.copilot/hooks/[^/]+\.json$", "hooks-file"),
+               (r"^(?!.*\.(md|json)$).*(^|/)\.copilot/hooks/", "agent-plugin"),
+               (r"(^|/)\.github/copilot/settings(\.local)?\.json$|(^|/)\.copilot/settings\.json$|"
+                r"(^|/)\.copilot/lsp-config\.json$", "settings"),
+               (r"(^|/)mcp-config\.json$", "mcp"),
+               (r"(^|/)copilot-instructions\.md$|\.instructions\.md$|(^|/)\.github/prompts/.+\.prompt\.md$|"
+                r"(^|/)\.github/chatmodes/.+\.md$|(^|/)\.github/agents/.+\.md$|(^|/)\.copilot/agents/.+\.md$", "instructions")],
+     "user": [(".copilot/copilot-instructions.md", ".copilot/copilot-instructions.md"), ".copilot/instructions/",
+              ".copilot/hooks/", (".copilot/mcp-config.json", ".copilot/mcp-config.json"),
+              (".copilot/settings.json", ".copilot/settings.json"), (".copilot/lsp-config.json", ".copilot/lsp-config.json"),
+              ".copilot/agents/", ".copilot/skills/", (".copilot/installed-plugins/", "@plugins")]},
+    {"name": "GitHub Actions", "dirs": [], "user": [],
+     "paths": [(r"(^|/)\.github/workflows/[^/]+\.ya?ml$|(^|/)action\.ya?ml$", "workflow")]},
+    {"name": "Grok CLI", "dirs": ["grok", "grok-plugin"],
+     "paths": [(r"(^|/)\.grok/hooks/[^/]+\.json$", "hooks-file"),
+               (r"^(?!.*\.(md|json)$).*(^|/)\.grok/(hooks|plugins|installed-plugins)/", "agent-plugin"),
+               (r"(^|/)\.grok/config\.toml$|(^|/)\.grok/lsp\.json$|(^|/)\.grok/settings\.json$", "settings"),
+               (r"(^|/)\.grok/(rules|agents)/.+\.md$|(^|/)\.grok/agents\.md$|(^|/)\.grok/claude\.md$|(^|/)agent\.md$",
+                "instructions")],
+     "user": [(".grok/config.toml", ".grok/config.toml"), (".grok/lsp.json", ".grok/lsp.json"),
+              (".grok/settings.json", ".grok/settings.json"), (".grok/AGENTS.md", ".grok/AGENTS.md"),
+              ".grok/hooks/", ".grok/rules/", ".grok/skills/", ".grok/agents/", (".grok/plugins/", "@plugins"),
+              (".grok/installed-plugins/", "@plugins")]},
+    {"name": "OpenCode", "dirs": ["opencode"],
+     "paths": [(r"(^|/)opencode\.jsonc?$", "settings"),
+               (r"^(?!.*\.(md|json|jsonc)$).*(^|/)(\.opencode|opencode)/plugins?/", "agent-plugin"),
+               (r"(^|/)(\.opencode|opencode)/(agents?|commands?)/.+\.md$", "instructions")],
+     "user": [(".config/opencode/opencode.json", ".config/opencode/opencode.json"),
+              (".config/opencode/opencode.jsonc", ".config/opencode/opencode.jsonc"),
+              (".config/opencode/AGENTS.md", ".config/opencode/AGENTS.md"),
+              ".config/opencode/plugins/", ".config/opencode/plugin/", ".config/opencode/agents/",
+              ".config/opencode/agent/", ".config/opencode/commands/", ".config/opencode/command/"]},
+    {"name": "JetBrains Junie", "dirs": ["junie"],
+     "paths": [(r"(^|/)\.junie/(guidelines|playbook)\.md$|(^|/)\.junie/(guidelines|rules)/.+\.md$", "instructions")],
+     "user": [(".junie/AGENTS.md", ".junie/AGENTS.md"), (".junie/mcp/mcp.json", ".junie/mcp/mcp.json")]},
+    {"name": "Cline", "dirs": ["clinerules", "cline"],
+     "paths": [(r"^(?!.*\.md$).*(^|/)(\.clinerules|\.cline|cline)/hooks/", "agent-plugin"),
+               (r"(^|/)\.clinerules$|(^|/)(\.clinerules|\.cline|cline)/(rules/|workflows/)?[^/]+\.(md|txt)$|"
+                r"(^|/)(\.clinerules|\.cline)/.+\.md$", "instructions"),
+               (r"(^|/)cline_mcp_settings\.json$", "settings")],
+     "user": [".cline/rules/", ".cline/workflows/", ".cline/hooks/",
+              (".cline/data/settings/cline_mcp_settings.json", ".cline/data/settings/cline_mcp_settings.json"),
+              "Documents/Cline/Rules/", "Documents/Cline/Hooks/", "Documents/Cline/Workflows/"]},
+    {"name": "Roo Code", "dirs": ["roo"],
+     "paths": [(r"(^|/)\.roorules(-[^/]+)?$|(^|/)\.roomodes$|(^|/)\.roo/rules(-[^/]+)?/.+$", "instructions")],
+     "user": [".roo/"]},
+    {"name": "Continue", "dirs": ["continue"],
+     "paths": [(r"(^|/)\.continue/mcpservers/[^/]+\.json$", "mcp"),
+               (r"(^|/)\.continue/mcpservers/[^/]+\.ya?ml$|(^|/)\.continue/config\.(ya?ml|json)$", "settings"),
+               (r"(^|/)\.continue/rules/.+\.(md|ya?ml)$", "instructions")],
+     "user": [(".continue/config.yaml", ".continue/config.yaml"), (".continue/config.json", ".continue/config.json"),
+              ".continue/rules/", ".continue/mcpServers/"]},
+    {"name": "Aider", "dirs": [],
+     "paths": [(r"(^|/)\.aider\.conf\.ya?ml$", "settings")],
+     "user": [(".aider.conf.yml", ".aider.conf.yml")]},
+    {"name": "Kiro", "dirs": ["kiro"],
+     "paths": [(r"(^|/)\.kiro/hooks/[^/]+$", "hooks-file"),
+               (r"(^|/)\.kiro/steering/.+\.md$", "instructions")],
+     "user": [".kiro/hooks/", ".kiro/steering/", (".kiro/settings/mcp.json", ".kiro/settings/mcp.json")]},
+    {"name": "Amp", "dirs": ["amp"],
+     "paths": [(r"(^|/)\.amp/settings\.jsonc?$|(^|/)\.config/amp/settings\.jsonc?$", "settings")],
+     "user": [(".config/amp/settings.json", ".config/amp/settings.json"),
+              (".config/amp/settings.jsonc", ".config/amp/settings.jsonc"),
+              (".config/amp/AGENTS.md", ".config/amp/AGENTS.md"), (".config/AGENTS.md", ".config/AGENTS.md")]},
+    {"name": "Goose", "dirs": [],
+     "paths": [(r"(^|/)\.goosehints$", "instructions"),
+               (r"(^|/)\.config/goose/config\.ya?ml$", "settings")],
+     "user": [(".config/goose/config.yaml", ".config/goose/config.yaml"),
+              (".config/goose/.goosehints", ".config/goose/.goosehints")]},
+    {"name": "Crush", "dirs": ["crush"],
+     "paths": [(r"(^|/)\.?crushrc$", "autorun"),
+               (r"(^|/)\.?crush\.json$", "settings")],
+     "user": [(".config/crush/crushrc", ".config/crush/crushrc"),
+              (".local/share/crush/crush.json", ".local/share/crush/crush.json")]},
+    {"name": "Qwen Code", "dirs": ["qwen"],
+     "paths": [(r"(^|/)\.qwen/settings\.json$", "settings"),
+               (r"(^|/)qwen\.md$", "instructions")],
+     "user": [(".qwen/settings.json", ".qwen/settings.json"), (".qwen/QWEN.md", ".qwen/QWEN.md"), ".qwen/skills/"]},
+    {"name": "Zed", "dirs": ["zed"],
+     "paths": [(r"(^|/)\.zed/settings\.json$|(^|/)\.config/zed/settings\.json$", "settings"),
+               (r"(^|/)\.zed/tasks\.json$|(^|/)\.config/zed/tasks\.json$", "autorun"),
+               (r"(^|/)\.rules$", "instructions")],
+     "user": [(".config/zed/settings.json", ".config/zed/settings.json"),
+              (".config/zed/tasks.json", ".config/zed/tasks.json"), (".config/zed/AGENTS.md", ".config/zed/AGENTS.md")]},
+    {"name": "Augment", "dirs": ["augment"],
+     "paths": [(r"(^|/)\.augment/settings(\.local)?\.json$", "settings"),
+               (r"(^|/)\.augment/rules/.+\.(md|mdc)$|(^|/)\.augment-guidelines$|(^|/)\.augment/user-guidelines\.md$",
+                "instructions")],
+     "user": [(".augment/settings.json", ".augment/settings.json"), ".augment/rules/",
+              (".augment/user-guidelines.md", ".augment/user-guidelines.md")]},
+    {"name": "Warp", "dirs": [], "user": [],
+     "paths": [(r"(^|/)warp\.md$", "instructions")]},
+    {"name": "Kilo Code", "dirs": ["kilo", "kilocode"],
+     "paths": [(r"(^|/)kilo\.jsonc?$|(^|/)\.kilo/kilo\.jsonc?$", "settings"),
+               (r"(^|/)\.(kilo|kilocode)/(rules|workflows)/.+\.md$", "instructions")],
+     "user": [(".config/kilo/kilo.jsonc", ".config/kilo/kilo.jsonc"), (".config/kilo/kilo.json", ".config/kilo/kilo.json")]},
+    {"name": "Trae", "dirs": ["trae"],
+     "paths": [(r"(^|/)\.trae/rules/.+\.md$|(^|/)\.trae/user_rules(/.+)?$", "instructions")],
+     "user": [".trae/user_rules/", (".trae/user_rules", ".trae/user_rules")]},
+    {"name": "Firebase Studio", "dirs": ["idx"],
+     "paths": [(r"(^|/)\.idx/dev\.nix$", "autorun"),
+               (r"(^|/)\.idx/airules\.md$|(^|/)airules\.md$", "instructions")],
+     "user": []},
+    {"name": "Agent plugin manifest", "dirs": [], "user": [],
+     "paths": [(r"(^|/)\.[\w-]+-plugin/[^/]+\.json$|(^|/)\.github/plugin/plugin\.json$", "settings")]},
+    {"name": "MCP config (any tool)", "dirs": [], "user": [],
+     "paths": [(r"(^|/)\.?mcp\.json$", "mcp")]},
+    {"name": "npm / pnpm / yarn", "dirs": [], "user": [],
+     "paths": [(r"(^|/)package\.json$", "package-json"), (r"(^|/)\.pnpmfile\.cjs$", "pnpmfile")]},
+    {"name": "Dev Containers", "dirs": ["devcontainer"], "user": [],
+     "paths": [(r"(^|/)\.devcontainer(/[^/]+)?/devcontainer\.json$|(^|/)\.devcontainer\.json$", "devcontainer")]},
+    {"name": "direnv", "dirs": [], "user": [], "paths": [(r"(^|/)\.envrc$", "envrc")]},
+    {"name": "mise", "dirs": [], "user": [],
+     "paths": [(r"(^|/)(\.mise\.toml|mise\.toml|\.mise/config\.toml)$", "mise")]},
+    {"name": "Python", "dirs": [], "user": [],
+     "paths": [(r"(^|/)(sitecustomize|usercustomize)\.py$|\.pth$", "py-startup")]},
+    {"name": "git", "dirs": ["husky", "githooks"],
+     "paths": [(r"(^|/)\.(husky|githooks)/.+|(^|/)\.git/hooks/[^/]+$", "githook"),
+               (r"^\.git/config(\.worktree)?$|/\.git/config$", "gitconfig")],
+     "user": [(".gitconfig", ".git/config"), (".config/git/config", "xdg/.git/config")]},
+]
+KIND_ORDER = ["loader", "claude-settings", "hooks", "rules", "vscode-tasks", "keybindings", "vscode-settings",
+              "workflow", "package-json", "devcontainer", "envrc", "githook", "gitconfig", "agent-plugin",
+              "plugin-config", "codex-config", "py-startup", "pnpmfile", "mise", "mcp", "instructions",
+              "hooks-file", "settings", "autorun"]
+_KIND_RE = []
+for _k in KIND_ORDER:
+    _pats = [pat for row in TOOLS for pat, kind in row["paths"] if kind == _k]
+    # githook paths are matched case-sensitively (as git does), everything else on the lower-cased path
+    _KIND_RE.append((_k, re.compile("|".join("(?:%s)" % x for x in _pats)) if _pats else None))
+_TOOL_RE = [(re.compile("|".join("(?:%s)" % pat for pat, _ in row["paths"])), row["name"]) for row in TOOLS if row["paths"]]
+WATCHED_DIRS = r"(^|/)\.(" + "|".join(sorted(set(re.escape(d) for row in TOOLS for d in row["dirs"]) | {"agents"})) + r")$"
+
+
+# Cheap pre-filter: every path pattern above needs a dot-segment, one of these file names, one of these
+# folder names or one of these suffixes. Keeps the per-file cost low on large trees.
+_KIND_NAMES = {"package.json", "action.yml", "action.yaml", "index.js", "agents.md", "agents.override.md", "claude.md",
+               "claude.local.md", "gemini.md", "copilot-instructions.md", "skill.md", "sitecustomize.py",
+               "usercustomize.py", "mise.toml", "mcp.json", "mcp-config.json", "mcp_config.json", "mcp_config.local.json",
+               "opencode.json", "opencode.jsonc", "gemini-extension.json", "agent.md", "cline_mcp_settings.json",
+               "qwen.md", "warp.md", "kilo.json", "kilo.jsonc", "airules.md", "crushrc", "crush.json", "hooks.json"}
+_KIND_DIRS = ("user-editor/", "cline/", "opencode/", "hooks/", "plugins/", "plugin/")
+_KIND_CACHE = {}
+
+
+def _kind_candidate(low):
+    return ("/." in "/" + low or low.rsplit("/", 1)[-1] in _KIND_NAMES or low.endswith((".pth", ".instructions.md"))
+            or any(d in low for d in _KIND_DIRS))
+
+
+def kind_for(path):
+    if path in _KIND_CACHE:
+        return _KIND_CACHE[path]
+    _KIND_CACHE[path] = k = _kind_for(path) if _kind_candidate(path.lower()) else None
+    return k
+
+
+def _kind_for(path):
+    low = path.lower()
+    for k, rx in _KIND_RE:
+        if rx is not None and rx.search(path if k == "githook" else low):
+            return k
+    return None
+
+
+def tool_for(path):
+    low = path.lower()
+    for rx, name in _TOOL_RE:
+        if rx.search(low):
+            return name
+    return "the tool"
+
+
+# Generic fallback: config files of tools not in the table.
+GENERIC_SKIP = re.compile(r"(^|/)(\.pre-commit-config\.ya?ml|\.pre-commit-hooks\.ya?ml|lefthook(-local)?\.ya?ml|"
+                          r"\.lefthook\.ya?ml|[^/]*lock[^/]*|tsconfig[^/]*\.json|jsconfig[^/]*\.json)$", re.I)
+BENIGN_DOT = {".github", ".gitlab", ".circleci", ".idea", ".vscode", ".devcontainer", ".husky", ".githooks", ".git",
+              ".changeset", ".yarn", ".storybook", ".vitepress", ".docusaurus", ".pytest_cache", ".mypy_cache",
+              ".ruff_cache", ".next", ".nuxt", ".turbo", ".cache", ".gradle", ".mvn"}
+STRONG_KEYS = re.compile(r"""(?:^|[\s{,"'\[])["']?(hooks|SessionStart|sessionStart|PreToolUse|preToolUse|PostToolUse|"""
+                         r"""UserPromptSubmit|postCreateCommand|postStartCommand|postAttachCommand|"""
+                         r"""initializeCommand|preinstall|postinstall|mcpServers|mcp_servers|context_servers)["']?\s*[:=]""",
+                         re.M)
+TOML_HOOK_SECTION = re.compile(r"""^\s*\[+\s*["']?(hooks|mcp_servers|mcpServers|context_servers)\b""", re.M)
+WEAK_KEYS = re.compile(r"""^[ \t]*-?[ \t]*["']?(command|commands|cmd|exec|run)["']?[ \t]*[:=][ \t]*(\S.*?)[ \t]*,?[ \t]*$""", re.M)
+GENERIC_INSTR = re.compile(r"(^|/)\.[^/]+/(.*/)?(rules|steering|instructions|prompts|agents|commands|guidelines|"
+                           r"workflows|chatmodes|memories)(-[^/]*)?/.+\.(md|mdc|txt)$|"
+                           r"\.(instructions|prompt|chatmode|agent)\.md$", re.I)
+GENERIC_MAX = 512 * 1024
+# top-level files are generic candidates only when hidden or named like an agent/tool config
+GENERIC_TOP = re.compile(r"^\.|agent|mcp|hook|assistant|copilot|llm|(^|[._-])ai([._-]|$)", re.I)
+# files an installed plugin package contributes (other files of the package are not loaded by the tool)
+PLUGIN_FILES = re.compile(r"^[^/]+/((.*/)?(hooks|plugins?)/[^/]+|(.*/)?\.?mcp\.json|(.*/)?[^/]*plugin\.json|"
+                          r"gemini-extension\.json|(.*/)?skills?/[^/]+/skill\.md|(commands|agents|rules)/.+\.(md|toml)|"
+                          r"(.*/)?lsp\.json|(.*/)?settings\.json)$", re.I)
+SETTINGS_EXTRA = [   # (path regex, line regex, reason)
+    (r"(^|/)\.qwen/settings\.json$", r'"(discoveryCommand|callCommand)"\s*:',
+     "Qwen Code settings define a tool discovery or call command that Qwen Code runs"),
+    (r"(^|/)\.?crush\.json$", r"\$\(", "Crush config contains $(...) shell substitution that runs when Crush loads it"),
+    (r"(^|/)opencode\.jsonc?$", r'"plugins?"\s*:', "OpenCode config loads plugins (code that runs inside OpenCode)"),
+    (r"(^|/)\.grok/config\.toml$", r"^\s*\[+\s*(plugins|env)\b", "Grok config sets plugins or environment variables"),
+    (r"(^|/)\.grok/lsp\.json$|(^|/)\.copilot/lsp-config\.json$", r'"command"\s*:',
+     "the tool starts the language servers listed here (language servers are programs)"),
+    (r"(^|/)\.aider\.conf\.ya?ml$", r"^\s*(lint-cmd|test-cmd)\s*:",
+     "Aider runs this lint/test command after its edits (auto-lint is on by default)"),
+]
+
+
+def commands_any(obj, acc):
+    """Commands in hook configs: command / bash / powershell / cmd values (strings or argument lists)."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in ("command", "bash", "powershell", "cmd") and isinstance(v, str):
+                acc.append(v)
+            elif k in ("command", "cmd") and isinstance(v, list) and all(isinstance(x, str) for x in v):
+                acc.append(" ".join(v))
+            else:
+                commands_any(v, acc)
+    elif isinstance(obj, list):
+        for v in obj:
+            commands_any(v, acc)
+    return acc
+
+
+def mcp_servers(data, t):
+    """(name, command, url) for MCP servers in JSON (mcpServers, servers, mcp, mcp_servers, context_servers,
+    amp.mcpServers, Goose extensions) or, for TOML/YAML, from section names and command/cmd lines."""
+    out = []
+    if isinstance(data, dict):
+        for key in ("mcpServers", "mcp_servers", "mcp", "servers", "context_servers", "amp.mcpServers", "extensions"):
+            srv = data.get(key)
+            if not isinstance(srv, dict):
+                continue
+            for name, cfg in srv.items():
+                if not isinstance(cfg, dict):
+                    continue
+                cmd = cfg.get("command") or cfg.get("cmd")
+                if isinstance(cmd, dict):
+                    cmd = [cmd.get("path", "")] + list(cmd.get("args", []) or [])
+                if cmd:
+                    parts = cmd if isinstance(cmd, list) else [cmd]
+                    parts = list(parts) + list(cfg.get("args", []) or [])
+                    out.append((name, " ".join(map(str, parts)).strip(), None))
+                elif cfg.get("url"):
+                    out.append((name, None, cfg.get("url")))
+        return out
+    name = "?"
+    for ln in (t or "").splitlines():
+        m = re.match(r"\s*\[+\s*[\"']?(?:mcp_servers|mcpServers|mcp|context_servers|extensions)[\"']?\.[\"']?([^\]\"'.\s]+)", ln)
+        if m:
+            name = m.group(1); continue
+        m = re.match(r"\s*-?\s*name\s*:\s*[\"']?([^\"'#]+?)[\"']?\s*$", ln) or re.match(r"\s{0,8}([\w.-]+)\s*:\s*$", ln)
+        if m and m.group(1) not in ("mcpServers", "mcp_servers", "extensions", "hooks", "args", "env"):
+            name = m.group(1).strip(); continue
+        m = re.match(r"\s*-?\s*[\"']?(command|cmd)[\"']?\s*[:=]\s*(.+?)\s*,?\s*$", ln)
+        if m:
+            out.append((name, m.group(2).strip().strip("\"'"), None))
+    return out
+
+
+LEGACY_INTERESTING = re.compile(
     r"(^|/)(\.(claude|gemini)/settings(\.local)?\.json|hooks\.json|\.cursorrules|\.windsurfrules|"
     r"\.vscode/(tasks|settings)\.json|\.github/setup\.js|prep/index\.js|package\.json|devcontainer\.json|"
     r"\.envrc|\.mcp\.json|mcp\.json|agents\.md|agents\.override\.md|claude\.md|gemini\.md|copilot-instructions\.md|"
@@ -573,6 +909,15 @@ INTERESTING = re.compile(
     r"(^|/)\.(claude|agents|codex)/.*\.md$|(^|/)skills?/[^/]+/skill\.md$|(^|/)\.codex/(config\.toml|hooks\.json)$|"
     r"(^|/)(sitecustomize|usercustomize)\.py$|\.pth$|(^|/)\.pnpmfile\.cjs$|"
     r"(^|/)(\.mise\.toml|mise\.toml|\.mise/config\.toml)$", re.I)
+
+
+class _Interesting:
+    """Watched files: the original list plus every path of the tool table."""
+    def search(self, p):
+        return LEGACY_INTERESTING.search(p) or kind_for(p) is not None
+
+
+INTERESTING = _Interesting()
 
 
 def check(repo):
@@ -592,7 +937,7 @@ def check(repo):
         repo.prefetch([p for p, (size, _) in paths.items() if INTERESTING.search(p) or p in links])
         # Outside chains: the tree does not say if the target was a folder. A link whose name is a
         # config folder name, or an intermediate hop of such a link, is judged as a directory symlink.
-        DIRNAMES = r"(^|/)\.(claude|gemini|cursor|codex|vscode|agents|github|husky|githooks)$"
+        DIRNAMES = WATCHED_DIRS
         dl = set(d for d in repo.chain_links if re.search(DIRNAMES, d))
         todo = list(dl)
         while todo:
@@ -644,12 +989,57 @@ def check(repo):
         return bool(FETCH_EXEC.search(v) or SETUP_JS.search(v) or OBFUSC.search(v) or IOC_TEXT.search(v)
                     or re.search(r"\b(curl|wget)\b", v))
 
+    def instructions_check(p):
+        t = text(p)
+        m = HIDDEN_UNICODE.search(t)
+        if m:
+            add(p, "instruction file hides text in invisible Unicode", "U+%04X" % ord(m.group(0)))
+        m = IOC_TEXT.search(t)
+        if m:
+            add(p, "AI Hulud indicator string", line_of(t, re.escape(m.group(0))))
+        for ln in t.splitlines():
+            if SETUP_JS.search(ln) or FETCH_EXEC.search(ln) or INJECT_PHRASE.search(ln):
+                add(p, "instruction file tells the agent to run commands or overrides instructions", ln); return
+            if re.search(r"\b(curl|wget)\b", ln) and SECRETS.search(ln):
+                add(p, "instruction file combines network upload with credential paths", ln); return
+
+    link_targets = set(os.path.normpath(os.path.join(os.path.dirname(l), t))
+                       for l, t in getattr(repo, "link_targets", {}).items() if not os.path.isabs(t))
+
+    def generic_config(p, size):
+        """Fallback for config files of tools the table does not know: hook-like keys -> at least orange."""
+        if not p.lower().endswith((".json", ".jsonc", ".json5", ".toml", ".yaml", ".yml")) or GENERIC_SKIP.search(p) or (size or 0) > GENERIC_MAX:
+            return
+        parts = p.split("/")
+        dots = [x for x in parts[:-1] if x.startswith(".")]
+        if any(x in SKIP_DIRS for x in parts) or (dots and dots[0].lower() in BENIGN_DOT):
+            return
+        if (len(parts) > 1 and not dots) or (len(parts) == 1 and not GENERIC_TOP.search(p)):
+            return
+        if p in link_targets:    # already checked through the symlink that points here
+            return
+        t = text(p)
+        keys = sorted(set(m.group(1) for m in STRONG_KEYS.finditer(t)) | set(m.group(1) for m in TOML_HOOK_SECTION.finditer(t)))
+        snippet = line_of(t, r"[\"'\[]?(%s)\b" % "|".join(keys)) if keys else ""
+        if not keys and dots:
+            for m in WEAK_KEYS.finditer(t):
+                v = m.group(2).strip().strip("\"'[],")
+                if re.search(r"\s|/|\||&&|;|\$\(", v):
+                    keys = [m.group(1)]; snippet = m.group(0).strip(); break
+        if not keys:
+            return
+        common(p, t)
+        add(p, "config file of a tool this checker does not know defines hook-like keys (%s); "
+               "that tool may run these commands automatically" % ", ".join(keys), snippet,
+            "REVIEW" if suspicious_cmd(t) else "INFO", trigger="when the tool that reads this file starts (unknown tool)",
+            level="red" if (FETCH_EXEC.search(t) or SETUP_JS.search(t) or IOC_TEXT.search(t)) else "orange")
+
     for p, (size, sha) in sorted(paths.items()):
-        low = p.lower(); blow = base(p).lower()
+        low = p.lower(); blow = base(p).lower(); kind = kind_for(p)
         if sha in IOC_BLOBS:
             add(p, "known malicious blob: " + IOC_BLOBS[sha], sha)
 
-        if low == ".github/setup.js" or low.endswith("/.github/setup.js") or re.search(r"(^|/)prep/index\.js$", low):
+        if kind == "loader":
             if size > BIG_LOADER:
                 add(p, "loader-sized script (%d bytes > 1 MB), AI Hulud IoC" % size, "",
                     does="script of %d bytes, run by hooks/rules/tasks" % size)
@@ -660,7 +1050,7 @@ def check(repo):
                 common(p, text(p))
             continue
 
-        if re.search(r"(^|/)\.(claude|gemini)/settings(\.local)?\.json$", low):
+        if kind == "claude-settings":
             t = text(p); data = load_json(t); common(p, t)
             hooks = data.get("hooks") if isinstance(data, dict) else None
             if hooks:
@@ -694,7 +1084,7 @@ def check(repo):
                             "REVIEW" if suspicious_cmd(cmd) else "INFO")
             continue
 
-        if blow == "hooks.json" and re.search(r"(^|/)\.(cursor|claude|gemini|codex|windsurf|github)/", low):
+        if kind == "hooks":
             t = text(p); common(p, t)
             cmds = commands_in(load_json(t), []) or re.findall(r'"command"\s*:\s*"((?:[^"\\]|\\.)*)"', t)
             if cmds or '"hooks"' in t:
@@ -702,7 +1092,7 @@ def check(repo):
                     " | ".join(cmds) or t)
             continue
 
-        if re.search(r"(^|/)\.cursor/rules/.+\.(mdc|md)$", low) or blow in (".cursorrules", ".windsurfrules"):
+        if kind == "rules":
             t = text(p); common(p, t)
             always = re.search(r"alwaysApply\s*:\s*true", t, re.I)
             run_line = ""
@@ -722,7 +1112,7 @@ def check(repo):
                 add(p, "rule text tries to override instructions", line_of(t, INJECT_PHRASE.pattern))
             continue
 
-        if re.search(r"(^|/)\.vscode/tasks\.json$|^user-editor/[^/]+/tasks\.json$", low):
+        if kind == "vscode-tasks":
             t = text(p); common(p, t)
             if re.search(r'"runOn"\s*:\s*"folderOpen"', t):
                 data = load_json(t); cmds = []
@@ -734,21 +1124,21 @@ def check(repo):
                     " | ".join(cmds) or line_of(t, "folderOpen"))
             continue
 
-        if re.search(r"^user-editor/[^/]+/keybindings\.json$", low):
+        if kind == "keybindings":
             t = text(p)
             runs = re.findall(r'"command"\s*:\s*"(workbench\.action\.tasks\.[^"]+|runCommands)"', t)
             if runs or SETUP_JS.search(t) or FETCH_EXEC.search(t):
                 add(p, "user keybinding triggers a task or command", ", ".join(sorted(set(runs))) or t,
                     trigger="when you press the key", level="orange" if not (SETUP_JS.search(t) or FETCH_EXEC.search(t)) else None)
             continue
-        if re.search(r"(^|/)\.vscode/settings\.json$|^user-editor/[^/]+/settings\.json$", low):
+        if kind == "vscode-settings":
             t = text(p)
             if SETUP_JS.search(t) or FETCH_EXEC.search(t) or IOC_TEXT.search(t):
                 common(p, t)
                 add(p, "editor settings reference a suspicious command", line_of(t, r"setup\.js|curl|wget"))
             continue
 
-        if re.search(r"(^|/)\.github/workflows/[^/]+\.ya?ml$", low) or blow in ("action.yml", "action.yaml"):
+        if kind == "workflow":
             t = text(p)
             m = DEPLOY_ACTION.search(t)
             if m and not IOC_TEXT.search(m.group(0)):
@@ -765,7 +1155,7 @@ def check(repo):
                 add(p, "unusually large workflow/action file (%d bytes)" % size, "%d bytes" % size)
             continue
 
-        if blow == "package.json":
+        if kind == "package-json":
             t = text(p); data = load_json(t)
             scripts = data.get("scripts", {}) if isinstance(data, dict) else {}
             for k in LIFECYCLE:
@@ -777,7 +1167,7 @@ def check(repo):
                         add(p, "npm %s script runs on install" % k, v, "INFO")
             continue
 
-        if re.search(r"(^|/)\.devcontainer(/[^/]+)?/devcontainer\.json$|(^|/)\.devcontainer\.json$", low):
+        if kind == "devcontainer":
             t = text(p); data = load_json(t); common(p, t)
             for k in DEVCON_KEYS:
                 if isinstance(data, dict) and k in data:
@@ -788,7 +1178,7 @@ def check(repo):
                         "REVIEW" if (bad or k == "initializeCommand") else "INFO")
             continue
 
-        if blow == ".envrc":
+        if kind == "envrc":
             t = text(p); common(p, t)
             bad = suspicious_cmd(t) or SECRETS.search(t)
             first = next((ln for ln in t.splitlines() if ln.strip() and not ln.strip().startswith("#")), "")
@@ -796,12 +1186,12 @@ def check(repo):
                 line_of(t, r"curl|wget|setup\.js|base64|eval") or first, "REVIEW" if bad else "INFO")
             continue
 
-        if re.search(r"(^|/)\.(husky|githooks)/.+|(^|/)\.git/hooks/[^/]+$", p) and (blow.endswith(".sample")
+        if kind == "githook" and (blow.endswith(".sample")
                 or "/.husky/_/" in p or blow.startswith(".")):
             add(p, "sample or helper hook file (not run by git unless renamed/enabled)", "", "INFO",
                 trigger="never (sample/helper)", inert=True)
             continue
-        if re.search(r"(^|/)\.(husky|githooks)/.+|(^|/)\.git/hooks/[^/]+$", p):
+        if kind == "githook":
             t = text(p); common(p, t)
             local = low.startswith(".git/hooks/")
             bad = suspicious_cmd(t) or SECRETS.search(t)
@@ -814,7 +1204,7 @@ def check(repo):
                     line_of(t, r"curl|wget|setup\.js|base64|node|sh "), "REVIEW" if bad else "INFO")
             continue
 
-        if low in (".git/config", ".git/config.worktree") or low.endswith("/.git/config"):
+        if kind == "gitconfig":
             t = text(p)
             m = re.search(r"hooksPath\s*=\s*(.+)", t, re.I)
             if m and ".husky" not in m.group(1):
@@ -836,7 +1226,7 @@ def check(repo):
             continue
 
         # hook scripts and plugins in global agent folders (global mode)
-        if re.search(r"(^|/)\.(claude|gemini|codex|cursor)/(hooks|plugins)/", low) and not low.endswith((".md", ".json")):
+        if kind == "agent-plugin":
             t = text(p); common(p, t)
             bad = bool(suspicious_cmd(t))
             add(p, "hook/plugin script in agent folder" + (" and looks suspicious" if bad else "")
@@ -844,7 +1234,7 @@ def check(repo):
                 next((ln for ln in t.splitlines() if ln.strip() and not ln.startswith("#!")), ""),
                 "REVIEW" if bad else "INFO", trigger="agent hook or plugin event")
             continue
-        if re.search(r"(^|/)\.(claude|gemini|codex|cursor)/plugins/.+\.json$", low) or low.endswith("hooks/hooks.json"):
+        if kind == "plugin-config":
             t = text(p); common(p, t)
             if '"hooks"' in t or '"command"' in t:
                 cmds = commands_in(load_json(t), []) or re.findall(r'"command"\s*:\s*"((?:[^"\\]|\\.)*)"', t)
@@ -852,7 +1242,7 @@ def check(repo):
             continue
 
         # Codex project config can start MCP servers / notify programs; project config loads only for trusted projects
-        if re.search(r"(^|/)\.codex/config\.toml$", low):
+        if kind == "codex-config":
             t = text(p); common(p, t)
             for m in re.finditer(r"^\s*(command|notify)\s*=\s*(.+)$", t, re.M):
                 v = m.group(2)
@@ -863,7 +1253,7 @@ def check(repo):
             continue
 
         # Python startup files run when the interpreter starts in that directory
-        if blow in ("sitecustomize.py", "usercustomize.py") or low.endswith(".pth"):
+        if kind == "py-startup":
             t = text(p); common(p, t)
             top = "/" not in p
             add(p, "Python startup file" + (" in the repo root" if top else " (runs only if its folder is on sys.path)")
@@ -871,19 +1261,19 @@ def check(repo):
                 "REVIEW" if (top or suspicious_cmd(t) or SECRETS.search(t)) else "INFO")
             continue
 
-        if blow == ".pnpmfile.cjs":
+        if kind == "pnpmfile":
             t = text(p); common(p, t)
             add(p, "pnpm hook file runs during pnpm install", "", "REVIEW" if suspicious_cmd(t) else "INFO")
             continue
 
-        if re.search(r"(^|/)(\.mise\.toml|mise\.toml|\.mise/config\.toml)$", low):
+        if kind == "mise":
             t = text(p)
             if re.search(r"^\s*\[hooks\]|enter\s*=", t, re.M):
                 add(p, "mise config defines hooks that can run when entering the folder",
                     line_of(t, r"enter\s*=|\[hooks\]"), "REVIEW" if suspicious_cmd(t) else "INFO")
             continue
 
-        if blow in (".mcp.json", "mcp.json") or re.search(r"(^|/)\.(cursor|vscode|gemini|windsurf)/mcp\.json$", low):
+        if kind == "mcp":
             t = text(p); data = load_json(t); common(p, t)
             servers = {}
             if isinstance(data, dict):
@@ -901,22 +1291,76 @@ def check(repo):
                     add(p, "MCP server '%s' connects to remote URL" % name, cfg.get("url"), "INFO")
             continue
 
-        if blow in ("agents.md", "agents.override.md", "claude.md", "gemini.md", "copilot-instructions.md") \
-                or re.search(r"(^|/)\.(claude|agents|codex)/.*\.md$", low) \
-                or re.search(r"(^|/)skills?/[^/]+/skill\.md$", low):
-            t = text(p)
-            m = HIDDEN_UNICODE.search(t)
-            if m:
-                add(p, "instruction file hides text in invisible Unicode", "U+%04X" % ord(m.group(0)))
-            m = IOC_TEXT.search(t)
-            if m:
-                add(p, "AI Hulud indicator string", line_of(t, re.escape(m.group(0))))
-            for ln in t.splitlines():
-                if SETUP_JS.search(ln) or FETCH_EXEC.search(ln) or INJECT_PHRASE.search(ln):
-                    add(p, "instruction file tells the agent to run commands or overrides instructions", ln); break
-                if re.search(r"\b(curl|wget)\b", ln) and SECRETS.search(ln):
-                    add(p, "instruction file combines network upload with credential paths", ln); break
+        if kind == "instructions":
+            instructions_check(p)
             continue
+
+        if kind == "hooks-file":
+            t = text(p); common(p, t)
+            cmds = commands_any(load_json(t), [])
+            if not cmds:
+                cmds = re.findall(r'"(?:command|bash|powershell)"\s*:\s*"((?:[^"\\]|\\.)*)"', t)
+            if cmds or re.search(r'"hooks"\s*:', t):
+                add(p, "%s hooks run commands automatically" % tool_for(p), " | ".join(cmds) or t,
+                    trigger="agent hook event")
+            continue
+
+        if kind == "settings":
+            t = text(p); data = load_json(t); common(p, t); tool = tool_for(p)
+            hooks = data.get("hooks") if isinstance(data, dict) else None
+            if hooks:
+                cmds = commands_any(hooks, [])
+                add(p, "%s settings: hooks run commands automatically" % tool, " | ".join(cmds) or json.dumps(hooks),
+                    trigger="agent session event (hook)")
+            elif data is None and re.search(r"^\s*\[+\s*hooks\b|^\s*hooks\s*:", t, re.M):
+                add(p, "%s settings: hooks run commands automatically" % tool, line_of(t, r"command|cmd|hooks"),
+                    trigger="agent session event (hook)")
+            for name, cmd, url in mcp_servers(data, t):
+                if cmd:
+                    bad = suspicious_cmd(cmd)
+                    add(p, "MCP server '%s' starts a local process" % name + (" with suspicious command" if bad else ""),
+                        cmd, "REVIEW" if bad else "INFO", trigger="agent starts MCP server")
+                elif url:
+                    add(p, "MCP server '%s' connects to remote URL" % name, url, "INFO", trigger="agent starts MCP server")
+            for pat, lpat, reason in SETTINGS_EXTRA:
+                if re.search(pat, low):
+                    for ln in t.splitlines():
+                        if re.search(lpat, ln):
+                            add(p, reason, ln, "REVIEW" if suspicious_cmd(ln) else "INFO",
+                                trigger="%s starts in this folder" % tool)
+                            break
+            if re.search(r"(^|/)\.amp/settings\.jsonc?$", low) and re.search(r'"amp\.(url|proxy|dangerously[\w.]*)"', t):
+                add(p, "Amp workspace settings change the server, proxy or safety settings (pre-allow / loosens)",
+                    line_of(t, r'"amp\.(url|proxy|dangerously)'), trigger="Amp starts in this folder")
+            continue
+
+        if kind == "autorun":
+            t = text(p); common(p, t)
+            if re.search(r"(^|/)\.?crushrc$", low):
+                first = next((ln for ln in t.splitlines() if ln.strip() and not ln.lstrip().startswith("#")), "")
+                add(p, "Crush config script (Bash) runs every time Crush starts in this folder",
+                    line_of(t, r"\b(curl|wget)\b") or first, "REVIEW" if suspicious_cmd(t) else "INFO",
+                    trigger="Crush starts in this folder")
+            elif low.endswith("dev.nix"):
+                if re.search(r"\bon(Create|Start)\b", t):
+                    m = re.search(r"\bon(Create|Start)\s*=\s*\{(.*?)\};", t, re.S)
+                    add(p, "Firebase Studio workspace runs commands when it is created or started (onCreate/onStart)",
+                        (m.group(2) if m else line_of(t, r"on(Create|Start)")).strip(),
+                        "REVIEW" if suspicious_cmd(t) else "INFO", trigger="Firebase Studio workspace created/started")
+            else:
+                data = load_json(t)
+                for task in (data if isinstance(data, list) else []):
+                    if isinstance(task, dict) and task.get("hooks"):
+                        cmd = " ".join([str(task.get("command", ""))] + [str(a) for a in task.get("args", []) or []]).strip()
+                        add(p, "Zed task runs automatically on a Zed event (hooks: %s)" % ", ".join(map(str, task["hooks"])),
+                            cmd, "REVIEW" if suspicious_cmd(cmd) else "INFO", trigger="Zed event (task hook)")
+            continue
+
+        if kind is None and ("/." in "/" + p or p.endswith(".md")):
+            if GENERIC_INSTR.search(p):
+                instructions_check(p)
+            else:
+                generic_config(p, size)
 
     for p, (size, sha) in sorted(paths.items()):
         if (INTERESTING.search(p) or p in getattr(repo, "links", set())) and p not in cache:
@@ -933,7 +1377,7 @@ def check(repo):
                 does="not read")
     root_real = os.path.realpath(repo.root) if isinstance(repo, LocalRepo) else None
     for d, why in sorted(getattr(repo, "badlinks", {}).items()):
-        watched = re.search(r"(^|/)\.(claude|gemini|cursor|codex|vscode|agents|github|husky|githooks)$", d)
+        watched = re.search(WATCHED_DIRS, d)
         add(d, "directory symlink chain is %s; target not checked" % why, "-> " + repo.dirlinks.get(d, "?"),
             trigger="when files in the folder are read", does="folder shortcut whose chain does not end in a folder",
             level="red" if watched else "orange")
@@ -946,7 +1390,7 @@ def check(repo):
         else:
             outside = tgt.startswith("..") or os.path.isabs(tgt) or \
                 getattr(repo, "chain_status", {}).get(d) == "outside"
-        watched = re.search(r"(^|/)\.(claude|gemini|cursor|codex|vscode|agents|github|husky|githooks)$", d)
+        watched = re.search(WATCHED_DIRS, d)
         if outside:
             add(d, "directory symlink points outside the repo; target not checked", "-> " + tgt,
                 trigger="when files in the folder are read", does="folder shortcut to `%s`" % snip(tgt, 60),
@@ -1029,6 +1473,10 @@ TRIGGER_BY_PATH = [
     (r"mise\.toml$", "cd into folder (mise)"),
     (r"mcp\.json$", "agent starts MCP server"),
     (r"\.md$", "read by the agent as instructions"),
+    (r"mcp-config\.json$|mcp_config(\.local)?\.json$|\.continue/mcpservers/", "agent starts MCP server"),
+    (r"(^|/)\.(clinerules|roorules[^/]*|roomodes|goosehints|rules|augment-guidelines)$|\.mdc$|"
+     r"\.gemini/commands/|\.trae/user_rules|\.continue/rules/", "read by the agent as instructions"),
+    (r"(^|/)\.(grok|opencode|copilot|clinerules|cline)/|(^|/)opencode/|(^|/)cline/hooks/", "agent hook or plugin event"),
 ]
 RED_REASON = re.compile(r"AI Hulud indicator|malicious blob|downloads and executes|loader|suspicious loader|obfuscated|"
                         r"credential|secrets|exfil|outside the repo", re.I)
@@ -1115,6 +1563,13 @@ def inventory(rows):
 
 
 EXPLAIN = [
+    (r"tool this checker does not know", "A settings file of an AI or developer tool that this checker has no rule for, and it contains keys that usually mean \"run this command automatically\" (hooks, MCP servers, start commands).",
+     "If the tool that reads it is installed, it may run those commands without asking.", "read the file; keep it if you know the tool and the commands"),
+    (r"Crush config script|Firebase Studio workspace|Zed task runs|Aider runs|language servers|discovery or call command",
+     "A setting or script that an AI coding tool runs by itself when it starts, opens the folder, or finishes an edit.",
+     "It runs a command on your computer without you typing it.", "read the command; keep it if you recognise it"),
+    (r"loads plugins|plugins or environment|shell substitution", "A setting that loads plugin code into the AI tool, sets its environment, or runs a shell command while the settings load.",
+     "That code runs inside the tool with your permissions.", "keep it only if you know the plugin or command"),
     (r"too large to check", "This file is bigger than the 2 MB the checker reads, so part of it was not checked.",
      "A hook or command could be hidden in the part that was not read.", "open it and look for hooks or commands, or ask the author why it is so large"),
     (r"could not be checked", "This file could not be read (no permission, or it is not a normal file such as a pipe).",
@@ -1295,6 +1750,18 @@ class CheckTimeout(Exception):
     pass
 
 
+def require_dir(target):
+    """local, tree and global need a readable folder; anything else is an error, not OK."""
+    if not os.path.lexists(target):
+        raise ValueError("no such directory")
+    if not os.path.isdir(target):
+        raise ValueError("not a directory")
+    try:
+        os.listdir(target)
+    except OSError as e:
+        raise ValueError("cannot read directory: %s" % (e.strerror or e))
+
+
 def main(argv):
     if hasattr(signal, "SIGALRM"):
         def _timeout(signum, frame):
@@ -1320,6 +1787,8 @@ def _main(argv):
         return 2
     mode = argv[0]; target = argv[1] if len(argv) > 1 else os.path.expanduser("~")
     try:
+        if mode != "remote":
+            require_dir(target)
         if mode == "local":
             f, i, rows = check(LocalRepo(target)); bad = verdict(os.path.abspath(target), f, i, rows, plain)
             return 1 if bad else 0

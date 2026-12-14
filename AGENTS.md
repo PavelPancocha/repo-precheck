@@ -12,4 +12,5 @@ Short version:
 - Report the verdict (`OK` or `REVIEW`) and the inventory, and explain findings in plain words.
 - `OK` means "no known trap found", not "proven safe".
 
-The checker is [`repo-precheck.py`](repo-precheck.py).
+The checker is [`repo-precheck.py`](repo-precheck.py). The AI coding tools it knows, with sources,
+are listed in [docs/coverage.md](docs/coverage.md).
