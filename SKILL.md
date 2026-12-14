@@ -156,7 +156,7 @@ gitdir is 🟠. Remote without `gh` uses `GITHUB_TOKEN`/`GH_TOKEN` if set (never
 |---|---|---|
 | 🔴 | danger | downloads and runs code, obfuscated code, sends secrets out, a symlink pointing outside the repo, or a file or string known to be malicious (known blob hash, `setup.js` reference, campaign strings, delivery action) |
 | 🟠 | warning / potential danger | runs automatically but looks legitimate (e.g. a SessionStart hook running a repo script, `postinstall` build step), or the content is unclear, hidden or truncated |
-| 🟢 | safe / nothing to do | declared but harmless or inert: a `.sample` hook or husky helper, a symlink to a file/folder inside the repo, or a command that only prints text or runs a formatter (`echo`, `printf`, `true`, `:`, `exit`, `ruff`, `black`, `tsc`) with no network, or one standalone lint/test runner command (`npm run lint`, `npm run test`, `npm test`, eslint, prettier, pytest, jest, vitest); a runner that is chained, redirected, sent to the background with `&` or given extra arguments is 🟠 or 🔴, and a green runner is not a guarantee because lint and test scripts run project code |
+| 🟢 | safe / nothing to do | declared but harmless or inert: a `.sample` hook or husky helper, a symlink to a file/folder inside the repo, or a command that only prints text or runs a formatter (`echo`, `printf`, `true`, `:`, `exit`, `ruff`, `black`, `tsc`) with no network, or one bare lint/test runner command (`npm run lint`, `npm run test`, `npm test`, eslint, prettier, pytest, jest, vitest, also `ruff check` / `ruff format` / `vitest run`), optionally with plain file or folder targets such as `.`, `src/` or `tests/`; a runner with any flag or other extra argument, or one that is chained, redirected or sent to the background with `&`, is 🟠 or 🔴, and a green runner is not a guarantee because lint and test scripts run project code |
 
 Verdict mapping: any 🔴 → `REVIEW: <red reasons>`; otherwise any 🟠 → `REVIEW: <orange reasons>`;
 otherwise (only 🟢 or nothing found) → `OK`. Every 🟠 is reported as REVIEW on purpose:
@@ -2014,16 +2014,42 @@ LIGHT = {"red": "🔴", "orange": "🟠", "green": "🟢"}
 NET = re.compile(r"\b(curl|wget|fetch|nc|ncat|ssh|scp|iwr|irm|invoke-webrequest)\b|https?://|\bnpx\b|\b(pip|npm|pnpm|yarn|bun)\s+(install|i|add)\b", re.I)
 DOWNLOAD = re.compile(r"\b(curl|wget|iwr|irm|invoke-webrequest)\b|\bnpx\b|https?://", re.I)
 INERT_PART = re.compile(r"(echo|printf|true|:|exit(\s+\d+)?|ruff|black|tsc)(\s|$)", re.I)
-# lint and test runners: green only as one standalone command (optional flags and plain file/folder arguments)
-RUNNER_ONE = re.compile(r"(?:(?:npm|pnpm|yarn|bun)\s+(?:(?:run|run-script)\s+)?(?:lint|test|format|fmt|typecheck|check|prettier|eslint)"
-                        r"|eslint|prettier|pytest|jest|vitest|ruff|black|tsc)"
-                        r"(?:\s+(?:--?[A-Za-z][\w-]*(?:=\S+)?|[\w.][\w./-]*))*", re.I)
+RUNNERS = {"eslint", "prettier", "pytest", "jest", "vitest", "ruff", "black", "tsc"}
+PKG_MANAGERS = {"npm", "pnpm", "yarn", "bun"}
+PKG_SCRIPTS = {"lint", "test", "format", "fmt", "typecheck", "check", "prettier", "eslint"}
+# words that are part of the runner itself, not extra arguments
+RUNNER_SUBCOMMANDS = {"ruff": {"check", "format"}, "vitest": {"run"}}
+PLAIN_PATH = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._/-]*")   # no leading "-", no "=", no shell characters
+
+
+def bare_runner(cmd):
+    """True for one lint/test runner (or formatter) with no flags: the runner, its own subcommand
+    (ruff check, vitest run, npm run lint, npm test) and plain path targets such as ., src/ or tests/."""
+    if "\n" in cmd or "\r" in cmd:
+        return False
+    toks = cmd.split()
+    if not toks:
+        return False
+    head = toks[0].lower()
+    if head in PKG_MANAGERS:
+        rest = toks[1:]
+        if rest and rest[0].lower() in ("run", "run-script"):
+            rest = rest[1:]
+        if not rest or rest[0].lower() not in PKG_SCRIPTS:
+            return False
+        rest = rest[1:]
+    elif head in RUNNERS:
+        rest = toks[1:]
+        if rest and rest[0].lower() in RUNNER_SUBCOMMANDS.get(head, ()):
+            rest = rest[1:]
+    else:
+        return False
+    return all(PLAIN_PATH.fullmatch(t) for t in rest)
 
 
 def runner_only(cmd):
-    """True if the command is one standalone lint/test runner and not a print/format command."""
-    c = cmd.strip()
-    return "\n" not in c and "\r" not in c and bool(RUNNER_ONE.fullmatch(c)) and not INERT_PART.match(c)
+    """True if the command is one bare lint/test runner and not a print command."""
+    return bare_runner(cmd) and not INERT_PART.match(cmd.strip())
 
 
 def inert_cmd(cmd):
@@ -2031,7 +2057,7 @@ def inert_cmd(cmd):
     or for one standalone lint/test runner command. Any chaining, substitution, redirect or other
     extra payload around a runner is not green."""
     c = cmd.strip()
-    if "\n" not in c and "\r" not in c and RUNNER_ONE.fullmatch(c) and not NET.search(c):
+    if bare_runner(c) and not NET.search(c):
         return True
     if NET.search(cmd) or re.search(r"[\x60<>]|\$\(", cmd):
         return False
@@ -2039,7 +2065,9 @@ def inert_cmd(cmd):
         return False
     parts = [x.strip() for x in re.split(r"&&|\|\||[;&|\n\r]", cmd)]
     parts = [x for x in parts if x]
-    return bool(parts) and all(INERT_PART.match(x) for x in parts)
+    # ruff, black and tsc are formatters: in a chain they are green only without flags
+    return bool(parts) and all(bare_runner(x) if re.match(r"(ruff|black|tsc)(\s|$)", x, re.I) else INERT_PART.match(x)
+                               for x in parts)
 
 
 TRIGGER_BY_PATH = [

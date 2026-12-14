@@ -108,7 +108,7 @@ The full list is in the manual checklist in [SKILL.md](SKILL.md).
 
 | Color | Level | Meaning |
 |---|---|---|
-| 🟢 | safe / nothing to do | declared but harmless or inert, for example a `.sample` hook, a symlink inside the repository, a command that only prints text or runs a formatter, or one lint/test runner command such as `npm test` |
+| 🟢 | safe / nothing to do | declared but harmless or inert, for example a `.sample` hook, a symlink inside the repository, a command that only prints text or runs a formatter, or one bare lint/test runner command such as `npm test` or `eslint .` (no flags) |
 | 🟠 | warning / potential danger | runs automatically but looks legitimate (a normal build `postinstall`, a SessionStart hook running a repo script), or the content is unclear, hidden or could not be read |
 | 🔴 | danger | downloads and runs code (`curl \| sh`), obfuscated code, sends secrets out, a symlink pointing outside the repository, or a file or string known to be malicious |
 
@@ -184,6 +184,12 @@ patterns. It doesn't run the tools it knows about, so it can't see everything th
   lint or test script can run anything. If a runner is chained (`&&`, `;`, `|`), redirected, combined
   with `$()` or backticks, sent to the background with `&`, or given extra arguments after `--`, it is a
   warning or danger.
+- **Flags on runners are not safe.** A lint, test or formatter command is safe (🟢) only when it is
+  bare: the runner, a word that belongs to it (`ruff check`, `ruff format`, `vitest run`, `npm run lint`,
+  `npm test`) and plain file or folder targets such as `.`, `src/` or `tests/`. Any flag or other extra
+  argument makes it a warning (🟠), because flags such as `--rulesdir`, `--setupFiles`, `-p`, `--config`,
+  `--require` or `--plugin` can load code or settings from the repository. Arguments of `echo` and
+  `printf` are not affected, because they are only printed.
 - **Known indicators are a fixed list.** The malicious file hashes and strings come from published
   reports (see [Sources](#sources)). New variants with other names or contents are not recognized by
   those rules.
